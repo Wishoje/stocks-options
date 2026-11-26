@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Link, useForm, usePage } from '@inertiajs/vue3'
 import DialogModal from '@/Components/DialogModal.vue'
 
@@ -14,15 +14,18 @@ const cancelForm = useForm({})
 const resumeForm = useForm({})
 
 const flashStatus = computed(() => page.props.flash?.status)
+const complimentary = computed(() => props.subscription.state === 'complimentary')
+watch(complimentary, enabled => { if (enabled) confirmingCancellation.value = false })
 
 const statusTone = computed(() => {
-  if (['active', 'trialing', 'generic_trial'].includes(props.subscription.state)) return 'positive'
+  if (['active', 'trialing', 'generic_trial', 'complimentary'].includes(props.subscription.state)) return 'positive'
   if (['grace_period', 'past_due', 'incomplete', 'paused', 'status_conflict'].includes(props.subscription.state)) return 'warning'
   if (['ended', 'canceled', 'unpaid', 'incomplete_expired'].includes(props.subscription.state)) return 'negative'
   return 'neutral'
 })
 
 const formattedProviderStatus = computed(() => {
+  if (complimentary.value) return null
   const status = props.subscription.status
   if (!status) return null
   return status.replaceAll('_', ' ').replace(/\b\w/g, character => character.toUpperCase())
@@ -35,9 +38,9 @@ const formatDate = value => {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(date)
 }
 
-const trialEnd = computed(() => formatDate(props.subscription.trial_ends_at))
-const accessEnd = computed(() => formatDate(props.subscription.ends_at))
-const nextCharge = computed(() => formatDate(props.subscription.next_charge_at))
+const trialEnd = computed(() => complimentary.value ? null : formatDate(props.subscription.trial_ends_at))
+const accessEnd = computed(() => complimentary.value ? null : formatDate(props.subscription.ends_at))
+const nextCharge = computed(() => complimentary.value ? null : formatDate(props.subscription.next_charge_at))
 
 const closeCancellation = () => {
   if (cancelForm.processing) return
@@ -46,6 +49,7 @@ const closeCancellation = () => {
 }
 
 const cancel = () => {
+  if (complimentary.value) return
   cancelForm.post(route('billing.cancel'), {
     preserveScroll: true,
     onSuccess: () => { confirmingCancellation.value = false },
@@ -53,6 +57,7 @@ const cancel = () => {
 }
 
 const resume = () => {
+  if (complimentary.value) return
   resumeForm.post(route('billing.resume'), { preserveScroll: true })
 }
 </script>
@@ -63,7 +68,8 @@ const resume = () => {
       <div>
         <p class="account-settings-card__eyebrow">Membership</p>
         <h2 id="plan-settings-heading">Plan and billing</h2>
-        <p>Review the subscription state saved for this account and manage billing securely through Stripe.</p>
+        <p v-if="complimentary">Complimentary product access is enabled for this account.</p>
+        <p v-else>Review the subscription state saved for this account and manage billing securely through Stripe.</p>
       </div>
       <span class="account-status-pill" :data-tone="statusTone">
         <span aria-hidden="true" />
@@ -75,13 +81,14 @@ const resume = () => {
       <div class="account-plan-hero">
         <div>
           <span class="account-plan-hero__label">Current plan</span>
-          <strong>{{ subscription.plan_name || 'No subscription' }}</strong>
-          <span v-if="subscription.billing_interval">{{ subscription.billing_interval }} billing</span>
+          <strong>{{ subscription.plan_name || (complimentary ? 'Complimentary access' : 'No subscription') }}</strong>
+          <span v-if="complimentary">No paid plan is required for your access.</span>
+          <span v-else-if="subscription.billing_interval">{{ subscription.billing_interval }} billing</span>
           <span v-else-if="subscription.on_generic_trial">Trial without a saved Stripe subscription</span>
           <span v-else-if="!subscription.exists">Choose a plan to begin checkout</span>
         </div>
 
-        <div class="account-plan-actions">
+        <div v-if="!complimentary" class="account-plan-actions">
           <a
             v-if="subscription.can_open_portal"
             :href="route('billing.portal')"
@@ -165,11 +172,11 @@ const resume = () => {
       <div v-else-if="subscription.state === 'status_conflict'" class="account-inline-notice" data-tone="warning">
         <p>The provider status and saved end date conflict. Review billing before changing this account.</p>
       </div>
-      <div v-else-if="subscription.can_open_portal && !nextCharge" class="account-inline-notice">
+      <div v-else-if="!complimentary && subscription.can_open_portal && !nextCharge" class="account-inline-notice">
         <p>The next invoice date is available in Stripe's billing portal; it is not guessed from the plan cadence.</p>
       </div>
 
-      <div aria-live="polite">
+      <div v-if="!complimentary" aria-live="polite">
         <p v-if="flashStatus === 'subscription-canceled'" class="account-save-status" role="status">
           Cancellation scheduled for the end of the current billing period.
         </p>
@@ -180,6 +187,7 @@ const resume = () => {
     </div>
 
     <DialogModal
+      v-if="!complimentary"
       :show="confirmingCancellation"
       max-width="md"
       labelledby="cancel-subscription-dialog-title"

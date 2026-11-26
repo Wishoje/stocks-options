@@ -79,8 +79,13 @@ class BillingController extends Controller
 
     public function success(Request $request)
     {
-        $user = $request->user();
-        $subscriptionName = config('plans.default_subscription_name');
+        $access = ProductAccess::for($request->user());
+        if ($access['complimentary_plan'] !== null) {
+            BillingIntent::clearActivation($request);
+
+            return redirect()->to(BillingIntent::returnTo($request));
+        }
+
         $intent = BillingIntent::consumeCheckoutAttempt(
             $request,
             $request->query('attempt'),
@@ -88,7 +93,6 @@ class BillingController extends Controller
         );
 
         if (! $intent) {
-            $access = ProductAccess::for($user);
             if ($access['subscribed'] || $access['on_trial']) {
                 return redirect()->to(BillingIntent::returnTo($request));
             }
@@ -98,7 +102,7 @@ class BillingController extends Controller
                 ->with('status', 'checkout-return-unconfirmed');
         }
 
-        if (ProductAccess::for($user)['subscribed']) {
+        if ($access['subscribed']) {
             BillingIntent::clearActivation($request);
             $returnTo = BillingIntent::returnTo($request);
 
@@ -122,7 +126,7 @@ class BillingController extends Controller
     public function status(Request $request)
     {
         $access = ProductAccess::for($request->user());
-        $active = $access['subscribed'] || $access['on_trial'];
+        $active = $access['has_access'];
 
         if ($active) {
             BillingIntent::clearActivation($request);
@@ -139,6 +143,8 @@ class BillingController extends Controller
 
     public function portal(Request $request)
     {
+        abort_if(ProductAccess::complimentaryPlan($request->user()) !== null, 403);
+
         return $request->user()->redirectToBillingPortal(route('dashboard'));
     }
 

@@ -49,6 +49,9 @@ class AccountSettingsTest extends TestCase
             $table->timestamp('trial_ends_at')->nullable();
             $table->timestamps();
         });
+        $complimentaryPlanMigration = require database_path('migrations/2026_11_26_000000_add_complimentary_plan_to_users.php');
+        $complimentaryPlanMigration->up();
+
         Schema::create('subscriptions', function (Blueprint $table): void {
             $table->id();
             $table->foreignId('user_id')->constrained()->cascadeOnDelete();
@@ -107,6 +110,38 @@ class AccountSettingsTest extends TestCase
                 ->where('subscription.has_access', false)
                 ->where('subscription.can_open_portal', false)
                 ->where('sessionsSupported', false));
+    }
+
+    public function test_complimentary_account_has_product_access_without_billing_actions(): void
+    {
+        $user = User::factory()->create(['stripe_id' => 'cus_existing']);
+        $user->forceFill(['complimentary_plan' => 'earlybird'])->save();
+        $this->actingAs($user);
+
+        $this->get(route('profile.show'))->assertInertia(fn (Assert $page) => $page
+            ->component('Profile/Show')
+            ->where('subscription.state', 'complimentary')
+            ->where('subscription.status_label', 'Complimentary access')
+            ->where('subscription.plan_name', 'Early Bird')
+            ->where('subscription.active', true)
+            ->where('subscription.has_access', true)
+            ->where('subscription.exists', false)
+            ->where('subscription.needs_checkout', false)
+            ->where('subscription.on_trial', false)
+            ->where('subscription.ends_at', null)
+            ->where('subscription.can_open_portal', false)
+            ->where('subscription.can_cancel', false)
+            ->where('subscription.can_resume', false)
+            ->missing('auth.user.complimentary_plan'));
+
+        $this->get(route('dashboard'))->assertOk();
+        $this->get(route('billing.checkout'))->assertRedirect('/dashboard');
+        $this->get(route('billing.success'))->assertRedirect('/dashboard');
+        $this->getJson(route('billing.status'))->assertJsonPath('active', true);
+        $this->get(route('billing.portal'))->assertForbidden();
+        $this->post(route('billing.cancel'))->assertStatus(400);
+        $this->post(route('billing.resume'))->assertStatus(400);
+        $this->assertDatabaseCount('subscriptions', 0);
     }
 
     public function test_account_page_reports_a_configured_subscription_from_local_cashier_state(): void

@@ -121,6 +121,69 @@ describe('account settings', () => {
     wrapper.unmount()
   })
 
+  it('shows complimentary access without trial dates or Stripe prompts even when old billing fields remain', () => {
+    const wrapper = mount(ManageSubscriptionForm, {
+      props: { subscription: {
+        ...activeSubscription, state: 'complimentary', status_label: 'Complimentary access',
+        plan_name: 'Complimentary access', needs_checkout: true, on_generic_trial: true,
+        trial_ends_at: '2026-12-01T00:00:00Z', ends_at: '2026-12-02T00:00:00Z',
+        next_charge_at: '2026-12-03T00:00:00Z', can_resume: true,
+      } },
+      global: { mocks: { route: globalThis.route }, stubs: { DialogModal: dialogStub } },
+    })
+
+    expect(wrapper.get('.account-status-pill').attributes('data-tone')).toBe('positive')
+    expect(wrapper.get('.account-status-pill').text()).toBe('Complimentary access')
+    expect(wrapper.get('.account-plan-hero').text()).toContain('No paid plan is required for your access.')
+    expect(wrapper.get('.account-plan-facts').text()).toContain('Available')
+    expect(wrapper.find('.account-plan-actions').exists()).toBe(false)
+    expect(wrapper.find('time').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/Stripe|View plans|checkout|Cancel subscription|Resume subscription|Trial ends|Access ends|Next billing date|Provider state|Monthly billing/i)
+    expect(state.forms.every(form => form.post.mock.calls.length === 0)).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('closes an open cancellation dialog when access changes to complimentary', async () => {
+    const wrapper = mount(ManageSubscriptionForm, {
+      props: { subscription: activeSubscription },
+      global: { mocks: { route: globalThis.route }, stubs: { DialogModal: dialogStub } },
+    })
+    await wrapper.get('button.account-button--danger-quiet').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    await wrapper.setProps({ subscription: { ...activeSubscription, state: 'complimentary',
+      status_label: 'Complimentary access', plan_name: 'Complimentary access' } })
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.account-plan-actions').exists()).toBe(false)
+    expect(state.forms[0].post).not.toHaveBeenCalled()
+    await wrapper.setProps({ subscription: activeSubscription })
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('describes complimentary access in the account overview without a saved-billing-event claim', () => {
+    state.page.props = reactive({ flash: {}, auth: { user: { name: 'Complimentary Trader', email: 'member@example.test' } }, jetstream: {} })
+    const wrapper = mount(Show, {
+      props: { subscription: { ...noSubscription, state: 'complimentary', status_label: 'Complimentary access',
+        has_access: true, active: true, needs_checkout: false } },
+      global: {
+        mocks: { $page: state.page },
+        stubs: {
+          AppLayout: { template: '<div><slot name="header" /><slot /></div>' },
+          ManageSubscriptionForm: { template: '<section />' },
+          LogoutOtherBrowserSessionsForm: { template: '<section />' },
+        },
+      },
+    })
+
+    const overview = wrapper.get('.account-account-summary')
+    expect(overview.text()).toContain('Complimentary access')
+    expect(overview.text()).toContain('Dashboard access active')
+    expect(overview.text()).not.toContain('No plan selected')
+    expect(overview.text()).not.toContain('latest saved billing event')
+    wrapper.unmount()
+  })
+
   it('keeps account deletion locked while processing and presents each error once', async () => {
     const wrapper = mount(DeleteUserForm, {
       global: {

@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Jobs\SendLifecycleEmailJob;
 use App\Models\User;
+use App\Support\ProductAccess;
 use Illuminate\Console\Command;
 
 class RunLifecycleEmailAutomation extends Command
@@ -21,6 +22,10 @@ class RunLifecycleEmailAutomation extends Command
             ->whereNotNull('stripe_id')
             ->cursor()
             ->each(function (User $user) use ($subName, &$processed) {
+                if (ProductAccess::complimentaryPlan($user) !== null) {
+                    return;
+                }
+
                 $sub = $user->subscription($subName);
 
                 if (! $sub) {
@@ -40,7 +45,7 @@ class RunLifecycleEmailAutomation extends Command
                     $sub->ended()
                     && $sub->ends_at
                     && $sub->ends_at->lte(now()->subDays(7))
-                    && !($user->subscribed($subName) || $user->onTrial($subName))
+                    && ! ($user->subscribed($subName) || $user->onTrial($subName))
                 ) {
                     SendLifecycleEmailJob::dispatch(
                         $user->id,

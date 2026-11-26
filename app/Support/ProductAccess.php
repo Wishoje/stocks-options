@@ -15,7 +15,7 @@ final class ProductAccess
      * provider states as active. Product routes need a narrower, fail-closed
      * decision, so every caller uses the explicit state below instead.
      *
-     * @return array{has_access: bool, subscribed: bool, on_trial: bool, on_generic_trial: bool, needs_checkout: bool, subscription_state: string}
+     * @return array{has_access: bool, subscribed: bool, on_trial: bool, on_generic_trial: bool, needs_checkout: bool, subscription_state: string, complimentary_plan: ?string}
      */
     public static function for(?User $user): array
     {
@@ -27,6 +27,20 @@ final class ProductAccess
                 'on_generic_trial' => false,
                 'needs_checkout' => false,
                 'subscription_state' => 'none',
+                'complimentary_plan' => null,
+            ];
+        }
+
+        $complimentaryPlan = self::complimentaryPlan($user);
+        if ($complimentaryPlan !== null) {
+            return [
+                'has_access' => true,
+                'subscribed' => false,
+                'on_trial' => false,
+                'on_generic_trial' => false,
+                'needs_checkout' => false,
+                'subscription_state' => 'complimentary',
+                'complimentary_plan' => $complimentaryPlan,
             ];
         }
 
@@ -51,7 +65,16 @@ final class ProductAccess
             'on_generic_trial' => $onGenericTrial,
             'needs_checkout' => ! $subscriptionHasAccess,
             'subscription_state' => $subscriptionState,
+            'complimentary_plan' => null,
         ];
+    }
+
+    public static function complimentaryPlan(User $user): ?string
+    {
+        $plan = $user->getAttribute('complimentary_plan');
+        $plans = (array) config('plans.plans', []);
+
+        return is_string($plan) && isset($plans[$plan]) ? $plan : null;
     }
 
     public static function subscriptionState(?Subscription $subscription): string

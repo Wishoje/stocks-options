@@ -80,7 +80,7 @@ const accessTone = computed(() => {
             <div>
               <span class="account-account-summary__label">Plan status</span>
               <strong>{{ subscription.status_label }}</strong>
-              <span>{{ subscription.plan_name || 'No plan selected' }}</span>
+              <span>{{ subscription.plan_name || (subscription.state === 'complimentary' ? 'Complimentary access' : 'No plan selected') }}</span>
             </div>
             <div>
               <span class="account-account-summary__label">Product access</span>
@@ -88,7 +88,8 @@ const accessTone = computed(() => {
                 <span aria-hidden="true" />
                 {{ accessLabel }}
               </strong>
-              <span>Status reflects the latest saved billing event.</span>
+              <span v-if="subscription.state === 'complimentary'">Complimentary access is enabled for this account.</span>
+              <span v-else>Status reflects the latest saved billing event.</span>
             </div>
           </section>
 

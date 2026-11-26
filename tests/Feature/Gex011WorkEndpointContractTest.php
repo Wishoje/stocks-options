@@ -229,6 +229,42 @@ class Gex011WorkEndpointContractTest extends TestCase
         $this->assertSame(0, DB::table('work_run_slots')->count());
     }
 
+    public function test_complimentary_plan_can_add_to_watchlist_and_use_calculator(): void
+    {
+        $user = $this->createUser();
+        $user->forceFill(['complimentary_plan' => 'gex011-test'])->save();
+        Sanctum::actingAs($user->fresh());
+
+        $this->postJson('/api/watchlist', ['symbol' => 'MSFT'])
+            ->assertCreated()
+            ->assertJsonPath('symbol', 'MSFT');
+        $this->getJson('/api/option-chain?symbol=COLD')
+            ->assertAccepted()
+            ->assertJsonPath('underlying.symbol', 'COLD');
+        $this->postJson('/api/prime-calculator', ['symbol' => 'AAPL'])->assertAccepted();
+        $this->getJson('/api/eod/health')->assertForbidden();
+        $this->assertDatabaseCount('subscriptions', 0);
+
+        $user->forceFill(['complimentary_plan' => null])->save();
+        Sanctum::actingAs($user->fresh());
+        $this->getJson('/api/option-chain?symbol=COLD')->assertForbidden()
+            ->assertJsonPath('code', 'subscription_required');
+    }
+
+    public function test_complimentary_grant_requires_a_configured_plan_and_matching_feature(): void
+    {
+        $user = $this->createUser();
+        $user->forceFill(['complimentary_plan' => 'gex011-limited'])->save();
+        Sanctum::actingAs($user->fresh());
+        $this->getJson('/api/option-chain?symbol=COLD')->assertForbidden()
+            ->assertJsonPath('code', 'feature_not_available');
+
+        $user->forceFill(['complimentary_plan' => 'unknown'])->save();
+        Sanctum::actingAs($user->fresh());
+        $this->getJson('/api/option-chain?symbol=COLD')->assertForbidden()
+            ->assertJsonPath('code', 'subscription_required');
+    }
+
     public function test_calculator_start_rate_limit_returns_a_retryable_contract_without_creating_more_work(): void
     {
         config()->set('work_runs.rate_limits.user_per_minute', 1);
@@ -986,6 +1022,7 @@ class Gex011WorkEndpointContractTest extends TestCase
             $table->timestamp('email_verified_at')->nullable();
             $table->string('password');
             $table->timestamp('trial_ends_at')->nullable();
+            $table->string('complimentary_plan', 32)->nullable();
             $table->rememberToken();
             $table->timestamps();
         });

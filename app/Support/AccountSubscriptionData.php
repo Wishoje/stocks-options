@@ -11,18 +11,18 @@ final class AccountSubscriptionData
     /**
      * Build the local billing facts shown on the account page.
      *
-     * This deliberately avoids a live Stripe request. Cashier's persisted
-     * subscription is the authority for access and action availability.
+     * Use the locally recorded grant or subscription to describe access.
      *
      * @return array<string, bool|string|null>
      */
     public static function for(User $user): array
     {
         $subscriptionName = (string) config('plans.default_subscription_name', 'default');
-        $subscription = $user->subscription($subscriptionName);
         $access = ProductAccess::for($user);
+        $complimentaryPlan = $access['complimentary_plan'];
+        $subscription = $complimentaryPlan === null ? $user->subscription($subscriptionName) : null;
         $configuredOffer = ConfiguredBillingOffer::forPriceId($subscription?->stripe_price);
-        $planKey = $configuredOffer['plan'] ?? null;
+        $planKey = $complimentaryPlan ?? $configuredOffer['plan'] ?? null;
         $billing = $configuredOffer['billing'] ?? null;
         $onSubscriptionTrial = (bool) $access['on_trial'];
         $onGenericTrial = (bool) $access['on_generic_trial'];
@@ -35,7 +35,7 @@ final class AccountSubscriptionData
             'state' => $state,
             'status' => $subscription?->stripe_status,
             'status_label' => self::statusLabel($state),
-            'active' => in_array($state, ['active', 'trialing', 'grace_period'], true),
+            'active' => in_array($state, ['active', 'trialing', 'grace_period', 'complimentary'], true),
             'has_access' => (bool) $access['has_access'],
             'needs_checkout' => (bool) $access['needs_checkout'],
             'on_trial' => $onSubscriptionTrial || $onGenericTrial,
@@ -48,7 +48,7 @@ final class AccountSubscriptionData
             // The local subscription row does not contain the next invoice
             // date. Do not guess it from the configured cadence.
             'next_charge_at' => null,
-            'can_open_portal' => $user->hasStripeId(),
+            'can_open_portal' => $complimentaryPlan === null && $user->hasStripeId(),
             'can_cancel' => in_array($state, ['active', 'trialing'], true),
             'can_resume' => $state === 'grace_period',
         ];
@@ -60,6 +60,7 @@ final class AccountSubscriptionData
             'active' => 'Active',
             'trialing' => 'Trial active',
             'generic_trial' => 'Account trial',
+            'complimentary' => 'Complimentary access',
             'grace_period' => 'Cancels at period end',
             'past_due' => 'Payment past due',
             'incomplete' => 'Setup incomplete',
