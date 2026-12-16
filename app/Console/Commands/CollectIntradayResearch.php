@@ -2,12 +2,15 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LocksCommandProcess;
 use App\Services\IntradayResearch\IntradayResearchService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 
 final class CollectIntradayResearch extends Command
 {
+    use LocksCommandProcess;
+
     protected $signature = 'intraday-research:collect {--limit=100 : Symbols per bounded batch}';
 
     protected $description = 'Collect the private paired intraday experiment from retained evidence';

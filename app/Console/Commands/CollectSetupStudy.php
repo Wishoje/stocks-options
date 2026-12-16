@@ -2,12 +2,15 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LocksCommandProcess;
 use App\Services\SetupStudy\SetupStudyService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 
 final class CollectSetupStudy extends Command
 {
+    use LocksCommandProcess;
+
     protected $signature = 'setup-study:collect {--limit=6 : Symbols per bounded batch} {--backfill : Read up to fourteen retained intraday days}';
 
     protected $description = 'Keep compact owner-only setup study measurements from already recorded evidence';

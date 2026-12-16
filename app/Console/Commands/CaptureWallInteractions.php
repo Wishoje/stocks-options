@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LocksCommandProcess;
 use App\Models\WallObservation;
 use App\Services\IntradayWallTracker;
 use App\Services\WallInteractionService;
@@ -10,9 +11,12 @@ use App\Support\Symbols;
 use Carbon\CarbonImmutable;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class CaptureWallInteractions extends Command
 {
+    use LocksCommandProcess;
+
     protected $signature = 'walls:capture-interactions {--symbol=*} {--session=} {--local-review : Local-only manual collection}
         {--recover-previous : Populate absent price evidence for the latest completed session; requires explicit symbols}
         {--dry-run : Preview recovery without provider requests or writes}';
@@ -88,9 +92,7 @@ class CaptureWallInteractions extends Command
             return self::SUCCESS;
         }
         $symbols = $explicit ? array_unique(array_map([Symbols::class, 'canon'], $explicit))
-            : WallObservation::where('dataset', 'intraday_capture')->where('analysis_session', $session)
-                ->where('payload_json->scope->timeframe', IntradayWallTracker::LIVE_TIMEFRAME)
-                ->select('symbol')->distinct()->orderBy('symbol')->pluck('symbol')->all();
+            : $this->sessionSymbols($session);
         $cursor = $explicit ? null : Cache::get('walls:interaction-cursor');
         if ($cursor) {
             $symbols = array_merge(array_values(array_filter($symbols, fn ($s) => strcmp($s, $cursor) > 0)),
@@ -153,5 +155,20 @@ class CaptureWallInteractions extends Command
         }
 
         return self::SUCCESS;
+    }
+
+    private function sessionSymbols(string $session): array
+    {
+        // The session index starts with symbol. Discover distinct keys using
+        // the index, then stop at the first matching reading for each symbol.
+        $symbols = DB::table('wall_observations')->distinct()->select('symbol');
+        $match = DB::table('wall_observations')->selectRaw('1')
+            ->whereColumn('wall_observations.symbol', 'candidates.symbol')
+            ->where('dataset', 'intraday_capture')->where('analysis_session', $session)
+            ->where('payload_json->scope->timeframe', IntradayWallTracker::LIVE_TIMEFRAME)
+            ->limit(1);
+
+        return DB::query()->fromSub($symbols, 'candidates')
+            ->where($match, '=', 1)->orderBy('candidates.symbol')->pluck('candidates.symbol')->all();
     }
 }

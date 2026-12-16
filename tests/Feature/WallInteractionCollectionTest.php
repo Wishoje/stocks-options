@@ -159,6 +159,28 @@ class WallInteractionCollectionTest extends TestCase
         Http::assertSentCount(2);
     }
 
+    public function test_discovery_checks_only_the_requested_session_and_live_scope_once_per_symbol(): void
+    {
+        config(['wall_tracking.interactions_enabled' => true]);
+        $this->observation('14d', 'SPY');
+        $this->observation('7d', 'SPY');
+        $this->observation('14d', 'QQQ');
+        $this->observation('7d', 'NVDA');
+        DB::table('wall_observations')->where('symbol', 'NVDA')->update(['analysis_session' => '2026-09-29']);
+        Http::fake(['*' => Http::response($this->provider())]);
+        DB::enableQueryLog();
+        $this->artisan('walls:capture-interactions')->assertSuccessful();
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        Http::assertSentCount(1);
+        $this->assertSame(['SPY'], WallObservation::where('dataset', 'intraday_price_bars')->pluck('symbol')->all());
+        $lookup = collect($queries)->first(fn ($query) => str_contains($query['query'], 'candidates'));
+        $this->assertNotNull($lookup);
+        $this->assertStringContainsString('select distinct "symbol" from "wall_observations"', $lookup['query']);
+        $this->assertStringContainsString('"wall_observations"."symbol" = "candidates"."symbol"', $lookup['query']);
+        $this->assertStringContainsString('limit 1', $lookup['query']);
+    }
+
     public function test_minute_reconciliation_does_not_refetch_a_successful_five_minute_bucket(): void
     {
         config(['wall_tracking.interactions_enabled' => true]);

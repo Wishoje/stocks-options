@@ -61,4 +61,53 @@ class PruneIntradayVolumesTest extends TestCase
             ->expectsOutput('Pruning intraday_option_volumes before 2026-10-22 07:00:00 UTC (batch=10000)...')
             ->assertSuccessful();
     }
+
+    public function test_dense_pages_use_an_exact_range_but_sparse_pages_preserve_holes(): void
+    {
+        $expired = ['symbol' => 'SPY', 'captured_at' => '2026-10-21 19:00:00'];
+        $fresh = ['symbol' => 'QQQ', 'captured_at' => '2026-10-23 06:00:00'];
+        $rows = [...array_fill(0, 1001, $expired), $fresh, ...array_fill(0, 600, $expired)];
+        foreach (array_chunk($rows, 300) as $chunk) {
+            DB::table('intraday_option_volumes')->insert($chunk);
+        }
+        $deletes = [];
+        DB::connection()->beforeExecuting(function ($sql, $bindings) use (&$deletes, $expired, $fresh): void {
+            if (! str_starts_with(strtolower(ltrim($sql)), 'delete')) {
+                return;
+            }
+            $deletes[] = [strtolower($sql), $bindings];
+            if (count($deletes) === 1) {
+                DB::table('intraday_option_volumes')->where('id', 500)->update($fresh);
+            } elseif (count($deletes) === 2) {
+                // A formerly fresh hole must never become part of this selection.
+                DB::table('intraday_option_volumes')->where('id', 1002)->update($expired);
+                DB::table('intraday_option_volumes')->where('id', 1602)->update($fresh);
+            }
+        });
+        $this->artisan('intraday:prune-option-volumes --hours=24 --batch=1000 --sleep-ms=0')
+            ->expectsOutput('Deleted 1599 rows total.')->assertSuccessful();
+        $this->assertSame([500, 1002, 1602], DB::table('intraday_option_volumes')->orderBy('id')->pluck('id')->all());
+        $this->assertCount(3, $deletes);
+        $this->assertStringContainsString('between ? and ?', $deletes[0][0]);
+        $this->assertSame([1, 1000], array_slice($deletes[0][1], 0, 2));
+        foreach (array_slice($deletes, 1) as [$sql]) {
+            $this->assertStringContainsString(' in (', $sql);
+            $this->assertLessThan(500, substr_count($sql, ','));
+        }
+    }
+
+    public function test_the_process_lock_prevents_another_pruner_and_allows_the_next_run(): void
+    {
+        DB::table('intraday_option_volumes')->insert(['symbol' => 'SPY', 'captured_at' => '2026-10-21 19:00:00']);
+        $lock = fopen(storage_path('framework/schedule-intraday-prune-option-volumes.lock'), 'c');
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $this->artisan('intraday:prune-option-volumes --sleep-ms=0')
+                ->expectsOutput('Skipped because this command is already running on this host.')->assertSuccessful();
+            $this->assertSame(1, DB::table('intraday_option_volumes')->count());
+        } finally {
+            fclose($lock);
+        }
+        $this->artisan('intraday:prune-option-volumes --sleep-ms=0')->expectsOutput('Deleted 1 rows total.')->assertSuccessful();
+    }
 }

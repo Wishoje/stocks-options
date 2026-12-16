@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\LocksCommandProcess;
 use App\Services\IntradayWallTracker;
 use App\Support\IntradayExpiryCatalog;
 use Carbon\CarbonImmutable;
@@ -10,6 +11,8 @@ use Illuminate\Support\Facades\Cache;
 
 class CaptureIntradayWalls extends Command
 {
+    use LocksCommandProcess;
+
     protected $signature = 'walls:capture-intraday {--symbol=* : Capture only these symbols} {--timeframe= : Capture only this expiry scope}';
 
     protected $description = 'Record bounded wall observations from existing stored market inputs';

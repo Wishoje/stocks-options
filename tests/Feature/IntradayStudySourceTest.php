@@ -146,6 +146,38 @@ class IntradayStudySourceTest extends TestCase
         $this->assertSame(100.0, $sample['bars'][0]['open']);
     }
 
+    public function test_price_pages_resolve_latest_ids_before_reading_bounded_payloads(): void
+    {
+        $this->checkpoint([$this->caseSeed()]);
+        $this->prices([$this->bar('2026-09-30T14:00:00Z', 100.1)]);
+        $symbols = ['SPY'];
+        for ($i = 0; $i < 12; $i++) {
+            $symbol = 'SYMBOL'.$i;
+            $symbols[] = $symbol;
+            $this->insert(['bars' => []], ['dataset' => 'intraday_price_bars', 'symbol' => $symbol, 'schema_version' => 'wall-price-bars.v1']);
+        }
+        $hash = $this->prices([$this->bar('2026-09-30T14:00:00Z', 100.4)]);
+        DB::enableQueryLog();
+        $result = app(IntradayStudySource::class)->read($symbols, '2026-09-30', '2026-09-30');
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertSame($hash, $result['samples'][0]['price_evidence_hash']);
+        $pages = [];
+        foreach ($queries as $query) {
+            $sql = strtolower($query['query']);
+            $this->assertStringNotContainsString('in (select', $sql);
+            if (str_contains($sql, 'max(id)')) {
+                $this->assertStringNotContainsString('payload_json', $sql);
+                $this->assertStringContainsString('limit 10', $sql);
+            } elseif (str_contains($sql, 'bars_oversized')) {
+                $this->assertStringContainsString('"id" in (', $sql);
+                $pages[] = count($query['bindings']);
+            }
+        }
+        $this->assertSame([10, 3], $pages);
+    }
+
     public function test_saved_terminal_outcome_separates_a_later_episode_with_identical_levels(): void
     {
         $this->checkpoint([$this->caseSeed()], extra: ['setup_lifecycle' => ['items' => [

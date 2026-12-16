@@ -329,15 +329,21 @@ final class IntradayStudySource
         $bundles = [];
         $lastId = 0;
         do {
-            $query = DB::table('wall_observations')->whereIn('id', $latest)->where('id', '>', $lastId)
+            // Resolve a page of IDs first. MySQL can otherwise walk the entire
+            // primary index looking for the results of the grouped subquery.
+            $ids = (clone $latest)->where('id', '>', $lastId)->orderBy('id')
+                ->limit(self::PAGE_SIZE)->pluck('id');
+            if ($ids->isEmpty()) {
+                break;
+            }
+            $lastId = (int) $ids->last();
+            $query = DB::table('wall_observations')->whereIn('id', $ids)
                 ->orderBy('id')->limit(self::PAGE_SIZE)->select(['id', 'symbol', 'analysis_session', 'content_hash', 'recorded_at',
                     'payload_json->state as state', 'payload_json->dataset as source_dataset',
                     'payload_json->demonstration as demonstration', 'payload_json->provenance->quote_source as quote_source']);
             $this->boundedProjection($query, 'payload_json->bars', 'bars', 131072);
             $rows = $query->get();
-            $count = $rows->count();
             foreach ($rows as $row) {
-                $lastId = $row->id;
                 if ($this->synthetic((array) $row)) {
                     continue;
                 }
@@ -382,7 +388,7 @@ final class IntradayStudySource
                     'hash' => $row->content_hash, 'recorded_at' => $this->iso($row->recorded_at)];
             }
             unset($rows);
-        } while ($count === self::PAGE_SIZE);
+        } while ($ids->count() === self::PAGE_SIZE);
 
         return $bundles;
     }
