@@ -15,10 +15,13 @@ use App\Jobs\FetchCalculatorChainJob;
 use App\Jobs\FetchOptionChainDataJob;
 use App\Jobs\FetchPolygonIntradayOptionsJob;
 use App\Jobs\FetchUnderlyingQuotesJob;
+use App\Jobs\GenerateSocialDraft;
+use App\Jobs\PrepareDailySocialDraft;
 use App\Jobs\PricesBackfillJob;
 use App\Jobs\PricesDailyJob;
 use App\Jobs\PrimeSymbolJob;
 use App\Jobs\PublishEodCacheVersionJob;
+use App\Jobs\PublishSocialPost;
 use App\Jobs\QueueSymbolEnrichmentJob;
 use App\Jobs\RebuildEodSnapshotManifestJob;
 use App\Jobs\RunSymbolBootstrapPhaseJob;
@@ -145,6 +148,18 @@ return [
         'write_strategy' => 'one current row per symbol, source-ordering and durable-owner fences; bounded four-symbol HTTP batch',
         'provider_timeout' => 10,
     ],
+    GenerateSocialDraft::class => [
+        'connection' => 'redis', 'queues' => ['default'], 'max_timeout' => 180,
+        'isolated_queues' => ['default'],
+        'tries' => 1, 'backoff' => [], 'identity' => 'session + slot',
+        'write_strategy' => 'unique draft job and conditional claim of a draft or blocked post',
+    ],
+    PrepareDailySocialDraft::class => [
+        'connection' => 'redis', 'queues' => ['default'], 'max_timeout' => 180,
+        'isolated_queues' => ['default'],
+        'tries' => 1, 'backoff' => [], 'identity' => 'session + slot + preparation date',
+        'write_strategy' => 'daily unique job, preparation date guard and conditional draft claim',
+    ],
     PricesBackfillJob::class => [
         'connection' => 'redis', 'queues' => ['default', 'prime'], 'max_timeout' => 540,
         'queue_timeouts' => ['default' => 540, 'prime' => 110],
@@ -173,6 +188,12 @@ return [
         'isolated_queues' => ['default', 'bootstrap-fast'],
         'tries' => 3, 'backoff' => $standardBackoff, 'identity' => 'sorted symbols + stable publication token',
         'write_strategy' => 'idempotent per-symbol EOD cache publication fence',
+    ],
+    PublishSocialPost::class => [
+        'connection' => 'redis', 'queues' => ['default'], 'max_timeout' => 150,
+        'isolated_queues' => ['default'],
+        'tries' => 1, 'backoff' => [], 'identity' => 'post id',
+        'write_strategy' => 'atomic approved-to-publishing claim and manual review of uncertain submissions',
     ],
     QueueSymbolEnrichmentJob::class => [
         'connection' => 'redis', 'queues' => ['bootstrap'], 'max_timeout' => 30,
