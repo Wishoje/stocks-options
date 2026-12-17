@@ -36,8 +36,13 @@ describe('Price behavior at the walls', () => {
   })
 
   it('does not carry the inspected event into another symbol or session payload', async () => {
-    const wrapper = mount(WallInteractionPanel, { props: { interaction: data(), selectedEventId: 'break' } })
-    await wrapper.setProps({ interaction: { ...data(), events: [], current: { put: { strike: 350, status: 'touch' } } } })
+    const wrapper = mount(WallInteractionPanel, { props: { interaction: { ...data(), symbol: 'SPY' }, selectedEventId: 'break' } })
+    expect(wrapper.find('table').exists()).toBe(true)
+    // An assessment remains inspectable while it is still in the readings.
+    await wrapper.setProps({ interaction: { ...data(), symbol: 'SPY', events: [] } })
+    expect(wrapper.text()).toContain('Inspecting 10:10 AM ET')
+    const touch = { ...event, id: 'qqq-touch', strike: 350, status: 'touch' }
+    await wrapper.setProps({ interaction: { ...data(), symbol: 'QQQ', events: [], readings: [touch], current: { put: touch } } })
     expect(wrapper.find('table').exists()).toBe(false)
     expect(wrapper.text()).toContain('Touched the level')
     expect(wrapper.text()).not.toContain('Inspecting')
