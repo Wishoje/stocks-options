@@ -322,7 +322,7 @@ class FetchOptionChainDataJob extends QueueJob implements ShouldQueue
 
                 foreach ($expWindowSets as $set) {
                     $expDate = $set['date'];
-                    $expTs = $set['ts'];
+                    $T = $this->timeToExpirationYears($set['ts']);
                     $expId = (int) $expMap[$expDate];
                     $rows = [];
 
@@ -347,8 +347,6 @@ class FetchOptionChainDataJob extends QueueJob implements ShouldQueue
                             // Both chain adapters supply decimal IV: 1.5 means
                             // 150%, not 1.5%. Never infer units from magnitude.
                             $iv = $this->decimalIv($opt['impliedVolatility'] ?? null);
-
-                            $T = $this->timeToExpirationYears($expTs);
 
                             // Prefer pre-computed Greeks from the API (Polygon provides them).
                             // Fall back to our IV-based computation only when not available.
@@ -2590,7 +2588,7 @@ class FetchOptionChainDataJob extends QueueJob implements ShouldQueue
 
     protected function timeToExpirationYears(int $expirationTimestamp): float
     {
-        $now = time();
+        $now = now()->getTimestamp();
         $secondsToExp = max($expirationTimestamp - $now, 0);
         $yearInSeconds = 365 * 24 * 3600;
 
