@@ -62,8 +62,12 @@ final class WallInteractionService
         }
         try {
             $checkedKey = 'walls:bars:checked:'.$symbol.':'.$session;
-            $bucket = intdiv($now->getTimestamp(), 300);
-            if (Cache::get($checkedKey) === $bucket) {
+            // Advance the bucket when the next delayed five-minute close becomes eligible.
+            $cutoff = $this->cutoff($now);
+            $bucket = intdiv($cutoff->getTimestamp(), 300);
+            $checkedBucket = Cache::get($checkedKey);
+            // Redis can return an integer bucket as decimal text.
+            if ($checkedBucket === $bucket || $checkedBucket === (string) $bucket) {
                 return ['status' => 'recently_checked'];
             }
             $base = WallObservation::where('symbol', $symbol)->where('dataset', 'intraday_capture')
@@ -92,7 +96,6 @@ final class WallInteractionService
 
                 return ['status' => $response['status']];
             }
-            $cutoff = $this->cutoff($now);
             // The detector also validates OHLC, session hours and interval completion.
             $bars = (new WallInteractionDetector)->analyze($symbol, $session, '14d', [], $response['bars'], $cutoff)['bars'];
             $bars = array_map(function ($bar) {

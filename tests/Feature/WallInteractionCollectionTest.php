@@ -9,6 +9,9 @@ use App\Support\PolygonClient;
 use App\Support\ProviderConcurrencyLimiter;
 use App\Support\WallIntelligence\IntradayWallModel;
 use Carbon\CarbonImmutable;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\RedisStore;
+use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -34,16 +37,16 @@ class WallInteractionCollectionTest extends TestCase
         return CarbonImmutable::now('UTC');
     }
 
-    private function observation(string $timeframe = '7d', string $symbol = 'SPY'): array
+    private function observation(string $timeframe = '7d', string $symbol = 'SPY', string $observedAt = '14:00:00'): array
     {
         $payload = ['scope' => ['symbol' => $symbol, 'session' => '2026-09-30', 'timeframe' => $timeframe],
-            'observed_at' => '2026-09-30T14:00:00Z', 'scope_key' => $timeframe, 'basis_key' => 'basis',
+            'observed_at' => '2026-09-30T'.$observedAt.'Z', 'scope_key' => $timeframe, 'basis_key' => 'basis',
             'provenance' => ['quote_source' => 'test'], 'walls' => ['put' => [['strike' => 100]], 'call' => [['strike' => 110]]]];
         $json = json_encode($payload);
         WallObservation::insert(['content_hash' => hash('sha256', $json), 'scope_key' => hash('sha256', $timeframe),
             'symbol' => $symbol, 'dataset' => 'intraday_capture', 'schema_version' => IntradayWallModel::SCHEMA,
             'model_version' => IntradayWallModel::MODEL, 'observation_kind' => 'model_observation',
-            'analysis_session' => '2026-09-30', 'source_date' => '2026-09-29', 'observed_at' => '2026-09-30 14:00:00',
+            'analysis_session' => '2026-09-30', 'source_date' => '2026-09-29', 'observed_at' => '2026-09-30 '.$observedAt,
             'captured_at' => $this->now(), 'recorded_at' => $this->now(), 'quality_state' => 'modeled',
             'payload_bytes' => strlen($json), 'payload_json' => $json, 'historical_outcome_eligible' => false]);
 
@@ -149,14 +152,23 @@ class WallInteractionCollectionTest extends TestCase
         $this->observation();
         Http::fake(['*' => Http::response($this->provider())]);
         $service = app(WallInteractionService::class);
-        $first = $this->now()->addSeconds(20);
-        $this->travelTo($first);
-        $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $first)['status']);
-        $this->assertSame('recently_checked', $service->collect('SPY', '2026-09-30', $first->addMinutes(1))['status']);
-        $next = $first->addMinutes(5)->subSeconds(10);
+        $key = 'walls:bars:checked:SPY:2026-09-30';
+        $this->travelTo(CarbonImmutable::parse('2026-09-30T14:31:20Z'));
+        $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        $bucket = Cache::get($key);
+        $this->assertIsInt($bucket);
+
+        // The 14:20 close becomes usable at 14:35:30, even after a late previous run.
+        $this->travelTo(CarbonImmutable::parse('2026-09-30T14:35:29Z'));
+        $this->assertSame('recently_checked', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        $next = CarbonImmutable::parse('2026-09-30T14:35:30Z');
         $this->travelTo($next);
         $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $next)['status']);
         Http::assertSentCount(2);
+        $this->travelTo($next->addMinutes(10)->subSecond());
+        $this->assertSame($bucket + 1, Cache::get($key));
+        $this->travelTo($next->addMinutes(10));
+        $this->assertNull(Cache::get($key));
     }
 
     public function test_discovery_checks_only_the_requested_session_and_live_scope_once_per_symbol(): void
@@ -181,22 +193,109 @@ class WallInteractionCollectionTest extends TestCase
         $this->assertStringContainsString('limit 1', $lookup['query']);
     }
 
-    public function test_minute_reconciliation_does_not_refetch_a_successful_five_minute_bucket(): void
+    public function test_minute_collection_records_each_opening_bar_on_its_first_eligible_tick(): void
     {
         config(['wall_tracking.interactions_enabled' => true]);
-        $this->observation();
-        Http::fake(['*' => Http::response($this->provider())]);
-        $start = $this->now();
-        foreach ([0, 1, 2, 3] as $minutes) {
-            $this->travelTo($start->addMinutes($minutes));
+        $start = CarbonImmutable::parse('2026-09-30T13:50:01Z');
+        $this->travelTo($start);
+        $this->observation(observedAt: '13:30:00');
+        $first = strtotime('2026-09-30T13:30:00Z') * 1000;
+        $second = strtotime('2026-09-30T13:35:00Z') * 1000;
+        Http::fake(['*' => Http::response($this->provider(['results' => [
+            ['t' => $first, 'o' => 100, 'h' => 101, 'l' => 99, 'c' => 101],
+            ['t' => $second, 'o' => 101, 'h' => 102, 'l' => 100, 'c' => 102],
+        ]]))]);
+
+        for ($minute = 0; $minute <= 6; $minute++) {
+            $this->travelTo($start->addMinutes($minute));
             $this->artisan('walls:capture-interactions')->assertSuccessful();
         }
-        Http::assertSentCount(1);
-        $this->assertSame(1, WallObservation::where('dataset', 'intraday_price_bars')->count());
-        $this->travelTo($start->addMinutes(4)); // 14:35 begins the next five-minute bucket.
+
+        $captures = WallObservation::where('dataset', 'intraday_price_bars')->orderBy('id')
+            ->pluck('payload_json', 'recorded_at')->map(fn ($json) => array_column(json_decode($json, true)['bars'], 't'));
+        $this->assertSame([
+            '2026-09-30 13:51:01' => [$first],
+            '2026-09-30 13:56:01' => [$first, $second],
+        ], $captures->all());
+        Http::assertSentCount(3); // The 13:50:01 request preceded the first eligible close.
+    }
+
+    public function test_a_missed_minute_keeps_price_evidence_current_until_the_next_run(): void
+    {
+        config(['wall_tracking.interactions_enabled' => true]);
+        $start = CarbonImmutable::parse('2026-09-30T14:25:01Z');
+        $this->travelTo($start);
+        $observation = $this->observation();
+        Http::fake(['*' => Http::response($this->provider())]);
+        for ($minute = 0; $minute < 5; $minute++) {
+            $this->travelTo($start->addMinutes($minute));
+            $this->artisan('walls:capture-interactions')->assertSuccessful();
+        }
+
+        // Miss 14:30. The 14:10 close should still be fresh when the 14:15 close becomes eligible.
+        $this->travelTo(CarbonImmutable::parse('2026-09-30T14:30:31Z'));
+        $service = app(WallInteractionService::class);
+        $read = $service->read('SPY', '2026-09-30', '7d', [$observation]);
+        $this->assertSame('ready', $read['state']);
+        $this->assertSame('2026-09-30T14:10:00+00:00', $read['as_of']);
+
+        $this->travelTo(CarbonImmutable::parse('2026-09-30T14:31:01Z'));
         $this->artisan('walls:capture-interactions')->assertSuccessful();
-        Http::assertSentCount(2);
-        $this->assertSame(2, WallObservation::where('dataset', 'intraday_price_bars')->count());
+        $this->assertSame('2026-09-30T14:15:00+00:00', $service->read('SPY', '2026-09-30', '7d', [$observation])['as_of']);
+        Http::assertSentCount(3);
+    }
+
+    public function test_redis_string_buckets_limit_minute_collection_to_one_capture_per_symbol_per_five_minutes(): void
+    {
+        config(['wall_tracking.interactions_enabled' => true]);
+        $memory = new ArrayStore;
+        $connection = \Mockery::mock();
+        $connection->shouldReceive('setex')->andReturnUsing(fn ($key, $ttl, $value) => $memory->put($key, (string) $value, $ttl));
+        $connection->shouldReceive('get')->andReturnUsing($memory->get(...));
+        $connection->shouldReceive('del')->andReturnUsing($memory->forget(...));
+        $connection->shouldReceive('set', 'eval')->andReturn(true); // Uncontested lock and release.
+        $redis = \Mockery::mock(RedisFactory::class);
+        $redis->shouldReceive('connection')->andReturn($connection);
+        Cache::swap(Cache::repository(new RedisStore($redis)));
+
+        $symbols = ['NVDA', 'QQQ', 'SPY'];
+        $responses = [];
+        foreach ($symbols as $symbol) {
+            $this->observation('7d', $symbol);
+            $responses["*/ticker/{$symbol}/*"] = Http::response($this->provider(['ticker' => $symbol]));
+        }
+        Http::fake($responses);
+
+        $start = $this->now();
+        for ($minute = 0; $minute < 24; $minute++) { // 14:31 through 14:54 UTC spans five buckets.
+            $this->travelTo($start->addMinutes($minute));
+            $this->artisan('walls:capture-interactions')->assertSuccessful();
+        }
+
+        $counts = WallObservation::where('dataset', 'intraday_price_bars')->orderBy('symbol')->pluck('symbol')->countBy()->all();
+        $this->assertSame(['NVDA' => 5, 'QQQ' => 5, 'SPY' => 5], $counts);
+        $this->assertIsString(Cache::get('walls:bars:checked:SPY:2026-09-30'));
+        $service = app(WallInteractionService::class);
+        $this->assertSame('recently_checked', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        $this->assertSame('waiting_for_walls', $service->collect('SPY', '2026-09-29', $this->now())['status']);
+        Http::assertSentCount(15);
+    }
+
+    public function test_invalid_bucket_values_do_not_suppress_collection(): void
+    {
+        $this->observation();
+        Http::fake(['*' => Http::response($this->provider())]);
+        $service = app(WallInteractionService::class);
+        $key = 'walls:bars:checked:SPY:2026-09-30';
+        $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        $bucket = Cache::get($key);
+        $misses = [null, true, [], '', (float) $bucket, $bucket - 1, (string) ($bucket + 1),
+            $bucket.'.0', $bucket.'invalid', '0'.$bucket, '+'.$bucket, ' '.$bucket, $bucket.'e0'];
+        foreach ($misses as $invalid) {
+            Cache::put($key, $invalid, 600);
+            $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        }
+        Http::assertSentCount(1 + count($misses));
     }
 
     public function test_rate_limit_and_permission_failures_stop_following_provider_requests(): void
