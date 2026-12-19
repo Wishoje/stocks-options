@@ -14,8 +14,7 @@ use Illuminate\Support\Facades\Schedule;
 Schedule::command('walls:capture-intraday')->everyFiveMinutes()->withoutOverlapping(5)->onOneServer()->runInBackground()
     ->when(fn () => (bool) config('wall_tracking.enabled'));
 
-// Resume deferred batches promptly. Each symbol still fetches at most once
-// per successful five-minute bucket, after the shared provider deadline.
+// Recheck completed five-minute bars each minute. Deferred batches honor the provider deadline.
 Schedule::command('walls:capture-interactions')->everyMinute()->withoutOverlapping(5)->onOneServer()->runInBackground()
     ->when(fn () => (bool) config('wall_tracking.interactions_enabled'));
 

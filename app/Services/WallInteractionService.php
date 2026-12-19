@@ -62,8 +62,11 @@ final class WallInteractionService
         }
         try {
             $checkedKey = 'walls:bars:checked:'.$symbol.':'.$session;
-            $bucket = intdiv($now->getTimestamp(), 300);
-            if (Cache::get($checkedKey) === $bucket) {
+            // A late or corrected five-minute close can arrive on any minute tick.
+            $minute = intdiv($now->getTimestamp(), 60);
+            $checkedMinute = Cache::get($checkedKey);
+            // Redis can return the saved minute as decimal text.
+            if ($checkedMinute === $minute || $checkedMinute === (string) $minute) {
                 return ['status' => 'recently_checked'];
             }
             $base = WallObservation::where('symbol', $symbol)->where('dataset', 'intraday_capture')
@@ -78,13 +81,11 @@ final class WallInteractionService
             }
             $response = app(PolygonClient::class)->wallPriceBars($symbol, $session);
             if ($response['status'] === 'provider_deferred') {
-                // Keep the provider deadline, and do not mark a whole five-minute
-                // bucket checked when no completed response was available.
+                // The provider deadline controls when a deferred request can resume.
                 return array_intersect_key($response, array_flip(['status', 'reason', 'retry_not_before',
                     'request_attempted', 'http_status']));
             }
-            // Scheduler jitter must not turn a five-minute cadence into ten minutes.
-            Cache::put($checkedKey, $bucket, $now->addMinutes(10));
+            Cache::put($checkedKey, $minute, $now->addMinute());
             if ($response['status'] !== 'ready') {
                 if (in_array($response['status'], ['access_not_available', 'rate_limited'], true)) {
                     Cache::put('walls:bars:provider-backoff', true, $now->addMinutes(15));
