@@ -16,6 +16,7 @@ use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class WallInteractionCollectionTest extends TestCase
@@ -43,16 +44,18 @@ class WallInteractionCollectionTest extends TestCase
         string $symbol = 'SPY',
         string $observedAt = '14:00:00',
         array $changes = [],
+        string $session = '2026-09-30',
     ): array {
-        $payload = ['scope' => ['symbol' => $symbol, 'session' => '2026-09-30', 'timeframe' => $timeframe],
-            'observed_at' => '2026-09-30T'.$observedAt.'Z', 'scope_key' => $timeframe, 'basis_key' => 'basis',
+        $payload = ['scope' => ['symbol' => $symbol, 'session' => $session, 'timeframe' => $timeframe],
+            'observed_at' => $session.'T'.$observedAt.'Z', 'scope_key' => $timeframe, 'basis_key' => 'basis',
             'provenance' => ['quote_source' => 'test'], 'walls' => ['put' => [['strike' => 100]], 'call' => [['strike' => 110]]]];
         $payload = array_replace_recursive($payload, $changes);
         $json = json_encode($payload);
         WallObservation::insert(['content_hash' => hash('sha256', $json), 'scope_key' => hash('sha256', $timeframe),
             'symbol' => $symbol, 'dataset' => 'intraday_capture', 'schema_version' => IntradayWallModel::SCHEMA,
             'model_version' => IntradayWallModel::MODEL, 'observation_kind' => 'model_observation',
-            'analysis_session' => '2026-09-30', 'source_date' => '2026-09-29', 'observed_at' => '2026-09-30 '.$observedAt,
+            'analysis_session' => $session, 'source_date' => CarbonImmutable::parse($session)->subDay()->toDateString(),
+            'observed_at' => $session.' '.$observedAt,
             'captured_at' => $this->now(), 'recorded_at' => $this->now(), 'quality_state' => 'modeled',
             'payload_bytes' => strlen($json), 'payload_json' => $json, 'historical_outcome_eligible' => false]);
 
@@ -134,6 +137,130 @@ class WallInteractionCollectionTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_unchanged_completed_bars_reuse_original_evidence_but_advance_the_check_and_evaluation(): void
+    {
+        $wall = $this->observation();
+        $first = $this->provider(['request_id' => 'first']);
+        $next = $this->provider(['request_id' => 'next']);
+        $next['results'][2] = array_reverse($next['results'][2], true);
+        $next['results'][3]['c'] = 99.55; // The delayed cutoff still excludes this bar.
+        $next['results'] = array_reverse($next['results']);
+        Http::fakeSequence()->push($first)->push($next);
+        $service = app(WallInteractionService::class);
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $original = WallObservation::where('dataset', 'intraday_price_bars')->sole();
+
+        $this->travel(1)->minutes();
+        $result = $service->collect('SPY', '2026-09-30', $this->now());
+        $this->assertSame('recorded', $result['status']);
+        $this->assertSame('recently_checked', $service->collect('SPY', '2026-09-30', $this->now())['status']);
+        Http::assertSentCount(2);
+        $this->assertSame([...$result, 'checked_at' => $this->now()->toIso8601String()], Cache::get('walls:bars:status:SPY:2026-09-30'));
+        $this->assertSame($original->getAttributes(), WallObservation::where('dataset', 'intraday_price_bars')->sole()->getAttributes());
+        $read = $service->read('SPY', '2026-09-30', '7d', [$wall]);
+        $this->assertSame($original->content_hash, $read['price_evidence_hash']);
+        $this->assertSame('2026-09-30 14:31:00', $read['price_recorded_at']);
+        $checkpoint = WallObservation::where('dataset', 'wall_interactions')->latest('id')->first();
+        $payload = json_decode($checkpoint->payload_json, true);
+        $this->assertSame($original->content_hash, $payload['price_evidence_hash']);
+        $this->assertSame('2026-09-30 14:32:00', $checkpoint->recorded_at);
+        $this->assertSame('2026-09-30T14:16:30+00:00', $payload['evaluated_through']);
+        $this->assertSame($read['current']['put']['evidence_bar_ids'], $payload['current']['put']['evidence_bar_ids']);
+    }
+
+    public function test_a_new_historical_scope_shares_price_evidence_but_a_new_session_gets_its_own(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2026-10-01T14:31:00Z'));
+        $this->observation();
+        $today = $this->provider();
+        foreach ($today['results'] as $i => $bar) {
+            $today['results'][$i]['t'] += 86400000;
+        }
+        Http::fakeSequence()->push($this->provider())->push($this->provider())->push($today);
+        $service = app(WallInteractionService::class);
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $price = WallObservation::where('dataset', 'intraday_price_bars')->sole();
+
+        $this->travel(1)->minutes();
+        $this->observation('14d');
+        $this->assertSame(2, $service->collect('SPY', '2026-09-30', $this->now())['scopes']);
+        $this->observation(session: '2026-10-01');
+        $service->collect('SPY', '2026-10-01', $this->now());
+
+        $prices = WallObservation::where('dataset', 'intraday_price_bars')->orderBy('id')->get();
+        $this->assertSame(['2026-09-30', '2026-10-01'], $prices->pluck('analysis_session')->all());
+        $checkpoints = WallObservation::where('dataset', 'wall_interactions')->where('recorded_at', $this->now())
+            ->get()->mapWithKeys(function ($row) {
+                $payload = json_decode($row->payload_json, true);
+
+                return [$payload['session'].'/'.$payload['timeframe'] => $payload['price_evidence_hash']];
+            });
+        $this->assertSame($price->content_hash, $checkpoints['2026-09-30/7d']);
+        $this->assertSame($price->content_hash, $checkpoints['2026-09-30/14d']);
+        $this->assertSame($prices->last()->content_hash, $checkpoints['2026-10-01/7d']);
+        Http::assertSentCount(3);
+    }
+
+    public static function incompatiblePriceEvidence(): array
+    {
+        return [
+            'different provider' => [['source' => 'another_provider']],
+            'unexpected schema' => [['schema_version' => 'wall-price-bars.v2']],
+            'synthetic evidence' => [['demonstration' => true]],
+        ];
+    }
+
+    #[DataProvider('incompatiblePriceEvidence')]
+    public function test_incompatible_evidence_cannot_supply_the_latest_price_reference_even_if_bars_match(array $changes): void
+    {
+        $this->observation();
+        Http::fake(['*' => Http::response($this->provider())]);
+        $service = app(WallInteractionService::class);
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $other = WallObservation::where('dataset', 'intraday_price_bars')->sole()->replicate();
+        $payload = array_replace(json_decode($other->payload_json, true), $changes);
+        $other->payload_json = json_encode($payload, JSON_PRESERVE_ZERO_FRACTION);
+        $other->payload_bytes = strlen($other->payload_json);
+        $other->content_hash = hash('sha256', $other->payload_json);
+        $other->save();
+
+        $this->travel(1)->minutes();
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $latest = WallObservation::where('dataset', 'intraday_price_bars')->latest('id')->first();
+        $this->assertGreaterThan($other->id, $latest->id);
+        $this->assertSame('massive_5m_unadjusted', json_decode($latest->payload_json, true)['source']);
+        $checkpoint = json_decode(WallObservation::where('dataset', 'wall_interactions')->latest('id')->value('payload_json'), true);
+        $this->assertSame($latest->content_hash, $checkpoint['price_evidence_hash']);
+    }
+
+    public function test_a_late_wall_can_trigger_a_watchlist_alert_with_unchanged_price_evidence(): void
+    {
+        DB::statement('CREATE TABLE watchlists (user_id INTEGER, symbol TEXT)');
+        DB::table('watchlists')->insert(['user_id' => 987, 'symbol' => 'SPY']);
+        $this->observation(observedAt: '14:15:00');
+        $response = $this->provider();
+        $response['results'][2]['h'] = 100.1;
+        $response['results'][2]['c'] = 100;
+        Http::fake(['*' => Http::response($response)]);
+        $service = app(WallInteractionService::class);
+        $watchlist = app(WallWatchlistService::class);
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $original = WallObservation::where('dataset', 'wall_interactions')->sole();
+        $this->assertSame([], $watchlist->read(987)['items']);
+
+        $this->travel(1)->minutes();
+        $this->observation(observedAt: '14:00:00');
+        $service->collect('SPY', '2026-09-30', $this->now());
+        $item = collect($watchlist->read(987)['items'])->firstWhere('side', 'put');
+        $this->assertSame('testing', $item['status']);
+        $this->assertNotEmpty($item['alert_keys']['testing']);
+        $latest = json_decode(WallObservation::where('dataset', 'wall_interactions')->latest('id')->value('payload_json'), true);
+        $this->assertCount(2, $latest['storage']['source_observation_hashes']);
+        $this->assertSame($original->payload_json, $original->fresh()->payload_json);
+        $this->assertSame(WallObservation::where('dataset', 'intraday_price_bars')->sole()->content_hash, $latest['price_evidence_hash']);
+        Http::assertSentCount(2);
+    }
+
     public function test_a_late_close_reaches_the_watchlist_on_the_next_minute_check(): void
     {
         DB::statement('CREATE TABLE watchlists (user_id INTEGER, symbol TEXT)');
@@ -169,6 +296,7 @@ class WallInteractionCollectionTest extends TestCase
         $this->assertSame('conditions_met', $item['status']);
         $this->assertSame('2026-09-30T14:15:00+00:00', $item['observed_at']);
         $this->assertNotEmpty($item['alert_keys']['setup']);
+        $this->assertSame(2, WallObservation::where('dataset', 'intraday_price_bars')->count());
         Http::assertSentCount(2);
     }
 
@@ -184,20 +312,36 @@ class WallInteractionCollectionTest extends TestCase
         Http::assertSentCount(2);
     }
 
-    public function test_revised_bars_append_evidence_without_overwriting_the_previous_assessment(): void
+    public static function corrections(): array
     {
+        return [
+            'latest close' => [2, 'c', 99.7, 99.85],
+            'earlier volume' => [0, 'v', 100, 101],
+            'earlier trades' => [1, 'n', 20, 19],
+        ];
+    }
+
+    #[DataProvider('corrections')]
+    public function test_revised_bars_append_evidence_without_overwriting_the_previous_assessment(
+        int $index, string $field, int|float $before, int|float $after,
+    ): void {
         $this->observation();
-        $revised = $this->provider();
-        $revised['results'][2]['c'] = 99.85;
-        Http::fakeSequence()->push($this->provider())->push($revised)->push($this->provider());
+        $initial = $this->provider();
+        $initial['results'][$index][$field] = $before;
+        $revised = $initial;
+        $revised['results'][$index][$field] = $after;
+        Http::fakeSequence()->push($initial)->push($revised)->push($initial);
         $service = app(WallInteractionService::class);
         $service->collect('SPY', '2026-09-30', $this->now());
         $original = WallObservation::where('dataset', 'intraday_price_bars')->first();
-        foreach ([99.85, 99.7] as $close) {
+        foreach ([$after, $before] as $value) {
             $this->travel(1)->minutes();
             $this->assertSame('recorded', $service->collect('SPY', '2026-09-30', $this->now())['status']);
-            $latest = json_decode(WallObservation::where('dataset', 'intraday_price_bars')->latest('id')->value('payload_json'), true);
-            $this->assertSame($close, $latest['bars'][2]['c']);
+            $latest = WallObservation::where('dataset', 'intraday_price_bars')->latest('id')->first();
+            $this->assertSame($value, json_decode($latest->payload_json, true)['bars'][$index][$field]);
+            $this->assertSame($this->now()->toDateTimeString(), $latest->recorded_at);
+            $checkpoint = json_decode(WallObservation::where('dataset', 'wall_interactions')->latest('id')->value('payload_json'), true);
+            $this->assertSame($latest->content_hash, $checkpoint['price_evidence_hash']);
         }
         $this->assertSame($original->payload_json, $original->fresh()->payload_json);
         $this->assertSame(3, WallObservation::where('dataset', 'intraday_price_bars')->count());
@@ -260,8 +404,7 @@ class WallInteractionCollectionTest extends TestCase
         }
 
         $firstSeen = WallObservation::where('dataset', 'intraday_price_bars')->orderBy('id')
-            ->pluck('payload_json', 'recorded_at')->map(fn ($json) => array_column(json_decode($json, true)['bars'], 't'))
-            ->unique();
+            ->pluck('payload_json', 'recorded_at')->map(fn ($json) => array_column(json_decode($json, true)['bars'], 't'));
         $this->assertSame([
             '2026-09-30 13:51:01' => [$first],
             '2026-09-30 13:56:01' => [$first, $second],
