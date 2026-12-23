@@ -128,10 +128,12 @@ const needsFollowUpPrime = (payload) => {
 
   if (!exp.length || !chain.length) return true
   if (status === 'no_snapshot' || status === 'no_expiry_snapshot') return true
-  if (payload.health?.price_refresh_due) return true
-  if (payload.health?.option_price_status === 'unavailable') return payload.health.price_refresh_due !== false
-  // Older responses have no price health metadata. A mixed chain is usable.
-  if (!payload.health?.option_price_status && !chain.some((row) => contractPremium(row) !== null)) return true
+  // The server gates recovery by session and freshness. Age alone never primes a priced chain.
+  const priceStatus = payload.health?.option_price_status
+  if (priceStatus === 'unavailable' || (!priceStatus && !chain.some((row) => contractPremium(row) !== null))) {
+    return payload.health?.price_refresh_due === true
+  }
+  if (payload.publication?.retained && payload.health?.price_refresh_due) return true
   if (status === 'partial') return true
 
   return false
@@ -752,14 +754,8 @@ const publishableChainResponse = (data) => {
   )
 }
 
-const olderPublication = (next, known) => {
-  if (!next || !known) return false
-  if (next.generation != null && known.generation != null && Number(next.generation) < Number(known.generation)) {
-    // An explicit pointer rollback identifies the displaced publication.
-    return !known.id || next.previous_publication_id !== known.id
-  }
-  return Date.parse(next.source_asof) < Date.parse(known.source_asof)
-}
+const earlierGeneration = (next, known) => next?.generation != null && known?.generation != null
+  && Number(next.generation) < Number(known.generation)
 
 const publishChain = (data) => {
   const status = String(data?.status ?? 'ok').toLowerCase()
@@ -824,10 +820,17 @@ const publishChain = (data) => {
   const incoming = attachServerDte(responseChain, responseExpirations)
     .map(normalizeContract)
     .filter(Boolean)
-  const known = lastKnownGood.get(requestKey())
+  let known = lastKnownGood.get(requestKey())
+  const previous = known?.responseMetadata.publication
+  const older = earlierGeneration(data.publication, previous)
+  // A pointer rollback identifies the displaced publication, even if the restored rows lack prices.
+  if (older && previous.id && data.publication.previous_publication_id === previous.id) {
+    lastKnownGood.delete(requestKey())
+    known = null
+  }
   if (known && (!incoming.some((contract) => contract.premium !== null)
     || (status === 'partial' && data.publication?.source === 'legacy')
-    || olderPublication(data.publication, known.responseMetadata.publication))) {
+    || older || Date.parse(data.publication?.source_asof) < Date.parse(previous?.source_asof))) {
     restoreKnownChain()
   } else {
     retainedPrices.value = false
@@ -1302,7 +1305,6 @@ const pollWorkRun = async (context) => {
             followRun: false,
           })
         if (!currentRequest(context)) return
-        if (response.data?.calculator?.status === 'superseded') retainedPrices.value = hasPrices.value
         if (terminalData?.status === 'no_options' && terminalData?.catalog_state === 'complete') {
           refreshState.value = 'no_options'
           refreshMessage.value = `No options are available for ${context.symbol}.`
@@ -1315,7 +1317,9 @@ const pollWorkRun = async (context) => {
           refreshMessage.value = 'Calculator data is ready.'
         }
       } else {
-        retainedPrices.value = hasPrices.value
+        if (progress.readiness[selectedExpiry.value]?.readiness !== 'ready') {
+          retainedPrices.value = hasPrices.value
+        }
         refreshState.value = 'failed'
         refreshMessage.value = response.data?.calculator?.failure_reason
           ?? response.data?.error?.message

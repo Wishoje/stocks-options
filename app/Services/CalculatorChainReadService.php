@@ -63,19 +63,32 @@ final class CalculatorChainReadService
         if ($selection['chain'] !== []) {
             $candidate = $latestManifest && $this->scopeMatches($latestManifest['run'], $resolvedExpiry)
                 ? $latestManifest['run'] : ($relevantManifest['run'] ?? null);
-            $retained = ($selection['publication']['retained'] ?? false)
-                || ((int) ($candidate['generation'] ?? 0) > (int) $selection['publication']['generation']
-                    && in_array($candidate['status'], ['failed', 'capped', 'superseded'], true));
+            $generation = (int) $selection['publication']['generation'];
+            $catalogGeneration = (int) ($catalog['generation'] ?? 0);
+            $unavailable = $selection['health']['priced_count'] === 0;
+            $pricedPredecessor = $selection['publication']['retained'];
+            // A complete catalog may include a newer observation than the expiry it serves.
+            // Independently published siblings at or above that generation are still current.
+            $retained = ! $unavailable && ($pricedPredecessor
+                || $catalogGeneration > $generation
+                || ((int) ($candidate['generation'] ?? 0) > $generation
+                    && in_array($candidate['status'], ['failed', 'capped', 'superseded'], true)));
             $selection['publication']['retained'] = $retained;
-            // Retry by the current publication clock, even when displaying its priced predecessor.
-            $received = CarbonImmutable::parse($publication['head_created_at'] ?? $selection['snapshot_at'], 'UTC');
-            $aged = $received->lessThanOrEqualTo(CalculatorExecutionFreshness::cutoff($now));
+            if ($unavailable) {
+                $selection['publication']['source_asof'] = null;
+            }
             $selection['health']['option_price_status'] = match (true) {
-                $selection['health']['priced_count'] === 0 => 'unavailable',
-                $aged || $retained => 'stale',
+                $unavailable => 'unavailable',
+                $retained => 'stale',
                 default => 'available',
             };
-            $selection['health']['price_refresh_due'] = $aged && Market::isRthOpen($now);
+            // An older zero head may serve its priced predecessor. A mixed catalog that
+            // already retried that head counts for reuse, never for the displayed price time.
+            $observedAt = $catalogGeneration > (int) ($publication['max_generation'] ?? 0)
+                ? $catalog['completed_at'] : ($publication['head_created_at'] ?? $selection['snapshot_at']);
+            $selection['health']['price_refresh_due'] = ($unavailable || $pricedPredecessor)
+                && Market::isRthOpen($now)
+                && CarbonImmutable::parse($observedAt, 'UTC')->lessThanOrEqualTo(CalculatorExecutionFreshness::cutoff($now));
         }
         $run = $this->runMetadata($relevantManifest);
         $catalogMetadata = $this->catalogMetadata(
@@ -548,7 +561,7 @@ final class CalculatorChainReadService
             'spot_price' => $spot,
             'coverage_too_narrow' => $coverageTooNarrow,
             'looks_truncated' => $looksTruncated,
-            'is_partial' => $partial || $stats['priced_count'] === 0,
+            'is_partial' => $partial,
         ];
     }
 

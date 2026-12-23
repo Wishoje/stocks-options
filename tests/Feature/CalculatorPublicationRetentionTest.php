@@ -6,8 +6,10 @@ use App\Support\CalculatorPruneArchive;
 use App\Support\CalculatorPublicationPruner;
 use App\Support\CalculatorPublicationRepository;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -43,15 +45,18 @@ class CalculatorPublicationRetentionTest extends TestCase
         parent::tearDown();
     }
 
-    private function publish(string $label, array $expiries): array
+    private function publish(string $label, array $expiries, ?string $unpriced = null): array
     {
         $repository = app(CalculatorPublicationRepository::class);
         $at = CarbonImmutable::parse('2026-10-01T14:00:00Z')->addMinutes((int) substr($label, -1));
         $run = $repository->startCatalogRun('PRUNE', ownerKey: $label, at: $at);
         $repository->freezeCatalog($run['id'], $expiries, 'test', $at, terminalCursorReached: true, at: $at);
         foreach ($expiries as $expiry) {
-            $repository->stageAndPublishExpiry($run['id'], $expiry, 'test', $at, $at,
-                [['ticker' => $label.'-'.$expiry, 'type' => 'call', 'strike' => 100, 'bid' => 1, 'ask' => 1.2, 'mid' => 1.1]], $at);
+            $row = ['ticker' => $label.'-'.$expiry, 'type' => 'call', 'strike' => 100];
+            if ($expiry !== $unpriced) {
+                $row += ['bid' => 1, 'ask' => 1.2, 'mid' => 1.1];
+            }
+            $repository->stageAndPublishExpiry($run['id'], $expiry, 'test', $at, $at, [$row], $at, catalogHasPrices: true);
         }
         $repository->completeCatalog($run['id'], $at);
 
@@ -68,6 +73,49 @@ class CalculatorPublicationRetentionTest extends TestCase
         $candidate = DB::table('calculator_expiry_publications')->where('run_id', $first['id'])->where('expiration', '2026-10-30')->first();
 
         return [$first, $candidate, CarbonImmutable::now('UTC')->subDays(7)];
+    }
+
+    public function test_a_carried_head_survives_both_pruners_and_catalog_rollback_without_cross_run_references(): void
+    {
+        if (! Schema::hasTable('option_snapshots')) {
+            Schema::create('option_snapshots', function (Blueprint $table): void {
+                $table->timestamp('fetched_at');
+            });
+        }
+        $repository = app(CalculatorPublicationRepository::class);
+        $expiry = '2026-11-20';
+        $expiries = ['2026-10-30', $expiry];
+        $first = $this->publish('mixed-1', $expiries);
+        $priced = $repository->expiryHead('PRUNE', $expiry);
+        $discardable = $this->publish('mixed-2', $expiries, $expiry);
+        $previous = $this->publish('mixed-3', $expiries, $expiry);
+        $current = $this->publish('mixed-4', $expiries, $expiry);
+
+        $this->artisan('calculator:prune-snapshots --sleep-ms=0')->assertSuccessful();
+        $this->assertDatabaseMissing('calculator_publication_runs', ['id' => $discardable['id']]);
+        $cutoff = CarbonImmutable::now('UTC')->subDays(7);
+        $pruner = app(CalculatorPublicationPruner::class);
+        $this->assertSame(1, $pruner->prune($pruner->candidates($cutoff), $cutoff)['publications']);
+        $repository->rollbackCatalog('PRUNE', $current['id']);
+        $this->assertSame($previous['id'], $repository->authoritativeCatalog('PRUNE')['run_id']);
+        $this->assertSame($priced, $repository->expiryHead('PRUNE', $expiry));
+        $this->assertSame($first['id'], $repository->publishedExpiry('PRUNE', $expiry)['run_id']);
+
+        // Move the price out of both expiry pointers while keeping the mixed catalog in place.
+        foreach ([5, 6] as $index) {
+            $run = $repository->startSelectedExpiryRun('PRUNE', $expiry, ownerKey: "selected-{$index}");
+            $at = CarbonImmutable::now('UTC')->addMinutes($index);
+            $repository->stageAndPublishExpiry($run['id'], $expiry, 'test', $at, $at,
+                [['type' => 'call', 'strike' => 100, 'mid' => $index]], $at);
+        }
+        $this->artisan('calculator:prune-snapshots --sleep-ms=0')->assertSuccessful();
+        $this->assertDatabaseMissing('calculator_publication_runs', ['id' => $first['id']]);
+        $this->assertFalse(DB::table('calculator_run_expirations as manifest')
+            ->leftJoin('calculator_expiry_publications as publication', 'manifest.publication_id', '=', 'publication.id')
+            ->whereNotNull('manifest.publication_id')
+            ->where(fn ($q) => $q->whereNull('publication.id')->orWhereColumn('manifest.run_id', '!=', 'publication.run_id'))
+            ->exists());
+        $this->assertSame(6.0, (float) $repository->publishedExpiry('PRUNE', $expiry)['rows'][0]['mid']);
     }
 
     public function test_individual_cleanup_archives_stale_siblings_without_changing_any_current_or_rollback_pointer(): void

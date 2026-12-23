@@ -150,6 +150,38 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         }
     }
 
+    public function test_durable_mixed_catalog_completes_and_is_not_eligible_again_on_the_next_tick(): void
+    {
+        $now = CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC');
+        $this->travelTo($now);
+        config([
+            'product_universe.enabled' => true, 'product_universe.symbols' => ['ADBE'],
+            'services.massive.key' => 'fake', 'services.massive.base' => 'https://massive.test',
+        ]);
+        $this->publishCatalog('ADBE', $now->subHour(), '2027-01-22');
+        $repository = app(CalculatorPublicationRepository::class);
+        $head = $repository->expiryHead('ADBE', '2027-01-22');
+        Http::fake([
+            '*/v3/snapshot?*' => Http::response(['results' => []]),
+            '*/v3/snapshot/options/ADBE*' => Http::response(['results' => [
+                ['details' => ['expiration_date' => '2027-01-22', 'contract_type' => 'call', 'strike_price' => 205]],
+                ['details' => ['expiration_date' => '2027-01-29', 'contract_type' => 'call', 'strike_price' => 205],
+                    'day' => ['close' => 1.5], 'updated' => '2026-12-23T16:30:00Z'],
+            ]]),
+        ]);
+        $scheduler = app(CalculatorPrimeScheduler::class);
+        $this->assertSame(['ADBE'], $scheduler->dispatchDue()['dispatched']);
+        $job = Bus::dispatched(FetchCalculatorChainJob::class)->sole();
+        $job->handle();
+        $this->assertSame('completed', WorkRun::findOrFail($job->workRunId)->status);
+        $this->assertSame($head, $repository->expiryHead('ADBE', '2027-01-22'));
+        $this->assertSame(2, $repository->authoritativeCatalog('ADBE')['completed_count']);
+        $this->travel(5)->minutes();
+        $this->assertSame(0, $scheduler->dispatchDue()['eligible_count']);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 1);
+        Http::assertSentCount(2);
+    }
+
     public function test_scheduled_recovery_from_a_zero_head_respects_cooldown_and_delayed_source_order(): void
     {
         $now = CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC');
@@ -173,7 +205,7 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
             '*/v3/snapshot?*' => Http::response(['results' => []]),
             '*/v3/snapshot/options/ADBE*' => Http::sequence()
                 ->push(['results' => [$contract]])
-                ->push(['results' => [$priced('2026-12-23T16:35:00Z', 2.25)]])
+                ->push(['results' => [$priced('2026-12-23T14:37:00Z', 2.25)]])
                 ->push(['results' => [$contract]])
                 ->push(['results' => [$priced('2026-12-23T16:50:00Z', 3.25)]])
                 ->push(['results' => [$priced('2026-12-23T16:49:59Z', 9.99)]]),
@@ -193,6 +225,9 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         $this->assertSame('completed', $tick()->status);
         $first = $repository->expiryHead('ADBE', $expiry);
         $this->assertSame(2.25, (float) $repository->publishedExpiry('ADBE', $expiry)['rows'][0]['mid']);
+        foreach ([$first, $repository->catalogHead('ADBE')] as $head) {
+            $this->assertSame('2026-12-23 14:37:00', substr($head['max_source_asof'], 0, 19));
+        }
         $this->travel(10)->minutes();
         $this->assertSame('failed', $tick()->status);
         $this->assertSame($first, $repository->expiryHead('ADBE', $expiry));
@@ -226,19 +261,30 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
             '*/v3/snapshot?*' => Http::response(['results' => []]),
             '*/v3/snapshot/options/ADBE*' => Http::sequence()
                 ->push(['results' => [$empty]])
-                ->push(['results' => [$empty + ['updated' => '2026-12-23T16:50:00Z', 'day' => ['close' => 2.25]]]])
+                ->push(['results' => [$empty]])
+                ->push(['results' => [$empty + ['updated' => '2026-12-23T16:43:00Z', 'day' => ['close' => 2.25]]]])
                 ->push(['results' => [$empty]]),
         ]);
         $refresh = function () use ($params): void {
             $this->postJson('/api/prime-calculator', $params)->assertAccepted();
             Bus::dispatched(FetchCalculatorChainJob::class)->last()->handle();
         };
-        $refresh();
-        $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'unavailable')
-            ->assertJsonPath('health.price_refresh_due', false)->assertJsonPath('chain.0.mid', null);
-        $this->travel(20)->minutes();
+        foreach ([1, 2] as $attempt) {
+            $refresh();
+            $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'unavailable')
+                ->assertJsonPath('run_state', 'complete')->assertJsonPath('failure_reason', null)
+                ->assertJsonPath('publication.retained', false)
+                ->assertJsonPath('health.price_refresh_due', false)->assertJsonPath('chain.0.mid', null);
+            $this->travel(9)->minutes();
+            $this->getJson($url)->assertJsonPath('health.price_refresh_due', false);
+            $this->postJson('/api/prime-calculator', $params)->assertOk()->assertJsonPath('coalesced', true);
+            Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, $attempt);
+            $this->travel(1)->minute();
+            $this->getJson($url)->assertJsonPath('health.price_refresh_due', true);
+        }
         $refresh();
         $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'available')
+            ->assertJsonPath('source_asof', '2026-12-23T16:43:00+00:00')
             ->assertJsonPath('health.price_refresh_due', false)->assertJsonPath('chain.0.mid', 2.25);
         $this->travel(10)->minutes();
         $refresh();
@@ -247,8 +293,8 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         $this->postJson('/api/prime-calculator', $params)->assertOk()->assertJsonPath('coalesced', true);
         $this->assertDatabaseCount('calculator_catalog_heads', 0);
         $this->assertDatabaseCount('option_snapshots', 0);
-        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 3);
-        Http::assertSentCount(6);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 4);
+        Http::assertSentCount(8);
     }
 
     public function test_execution_reuses_fresh_complete_catalog_without_provider_or_new_publication(): void

@@ -141,7 +141,9 @@ describe('calculator API response states', () => {
     it('allows manual entry on a zero-only ready chain and refreshes once without looping', async () => {
         localStorage.setItem('calculator_last_symbol', 'ADBE')
         axiosMock.get
-            .mockResolvedValueOnce({ data: januaryChain })
+            .mockResolvedValueOnce({ data: {
+                ...januaryChain, health: { option_price_status: 'unavailable', price_refresh_due: true },
+            } })
             .mockResolvedValueOnce(runResponse('completed'))
             .mockResolvedValueOnce({ data: januaryChain })
         axiosMock.post.mockResolvedValue(startResponse())
@@ -205,6 +207,7 @@ describe('calculator API response states', () => {
         axiosMock.get
             .mockResolvedValueOnce({ data: {
                 ...pricedJanuary, health: { price_refresh_due: true, option_price_status: 'stale' },
+                publication: { ...pricedJanuary.publication, retained: true },
             } })
             .mockResolvedValueOnce(runResponse('completed', { calculator: { status: 'superseded' } }))
             .mockResolvedValueOnce({ data: {
@@ -220,6 +223,91 @@ describe('calculator API response states', () => {
         expect(wrapper.text()).toContain('Stale option prices')
         expect(axiosMock.post).toHaveBeenCalledTimes(1)
         expect(axiosMock.get).toHaveBeenCalledTimes(3)
+    })
+
+    it('keeps a fresh selected publication when another expiry fails in the same run', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        axiosMock.get
+            .mockResolvedValueOnce({ data: { ...pricedJanuary, work_run: startResponse().data } })
+            .mockResolvedValueOnce(runResponse('failed', { calculator: {
+                status: 'failed', failure_reason: 'An expected expiration was missing.',
+                expirations: [
+                    { expiration: '2027-01-22', readiness: 'ready', publication_id: 'fresh' },
+                    { expiration: '2027-01-29', readiness: 'failed', failure_code: 'expected_expiry_missing' },
+                ],
+            } }))
+            .mockResolvedValueOnce({ data: {
+                ...pricedJanuary, status: 'partial', catalog_state: 'stale', run_state: 'failed',
+                health: { option_price_status: 'available', price_refresh_due: false },
+                publication: { ...pricedJanuary.publication, id: 'fresh', generation: 505 },
+                chain: [{ ...pricedJanuary.chain[0], mid: 3.1 }],
+            } })
+        wrapper = mount(Calculator)
+        await flushPromises()
+        expect(wrapper.text()).toContain('Mid: $3.10')
+        expect(wrapper.text()).not.toContain('Stale option prices')
+        expect(axiosMock.post).not.toHaveBeenCalled()
+    })
+
+    it('shows the carried price on cold and warm reads without priming it or a healthy sibling', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        const expirations = [...pricedJanuary.expirations, {
+            value: '2027-01-29', label: 'Jan 29', dte: 37, readiness: 'ready',
+        }]
+        const retained = {
+            ...pricedJanuary, expirations,
+            publication: { ...pricedJanuary.publication, retained: true },
+            health: { option_price_status: 'stale', price_refresh_due: false },
+        }
+        const sibling = {
+            ...pricedJanuary, expirations, resolved_expiry: '2027-01-29',
+            publication: { ...pricedJanuary.publication, id: 'sibling', generation: 505 },
+            health: { option_price_status: 'available', price_refresh_due: false },
+            chain: [{ ...pricedJanuary.chain[0], expiry: '2027-01-29', mid: 3.1, contract_symbol: 'sibling' }],
+        }
+        axiosMock.get.mockResolvedValueOnce({ data: retained })
+            .mockResolvedValueOnce({ data: sibling }).mockResolvedValueOnce({ data: retained })
+        wrapper = mount(Calculator)
+        await flushPromises()
+        expect(wrapper.text()).toContain('Stale option prices')
+        for (const label of ['Jan 29', 'Jan 22']) {
+            await wrapper.findAll('button').find((button) => button.text().includes(label)).trigger('click')
+            await flushPromises()
+            expect(wrapper.text().includes('Stale option prices')).toBe(label === 'Jan 22')
+        }
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe('2.2')
+        expect(wrapper.get('[data-testid="calculator-option-prices"]').text()).toContain('9:15')
+        expect(axiosMock.post).not.toHaveBeenCalled()
+        expect(axiosMock.get).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not start price recovery on an aged priced head from a previous API version', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        axiosMock.get.mockResolvedValue({ data: {
+            ...pricedJanuary, health: { price_refresh_due: true, option_price_status: 'stale' },
+            publication: { ...pricedJanuary.publication, retained: false },
+        } })
+        wrapper = mount(Calculator)
+        await flushPromises()
+        expect(axiosMock.post).not.toHaveBeenCalled()
+    })
+
+    it('honors an explicit rollback to an unpriced publication even with a warm cache', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        axiosMock.get.mockResolvedValueOnce({ data: pricedJanuary })
+            .mockResolvedValueOnce(runResponse('completed'))
+            .mockResolvedValueOnce({ data: {
+                ...januaryChain, health: { price_refresh_due: false, option_price_status: 'unavailable' },
+                publication: { ...januaryChain.publication, generation: 502, previous_publication_id: 'priced' },
+            } })
+        axiosMock.post.mockResolvedValue(startResponse())
+        wrapper = mount(Calculator)
+        await flushPromises()
+        await wrapper.get('[data-testid="calculator-refresh"]').trigger('click')
+        await flushPromises()
+        expect(wrapper.get('[data-testid="calculator-option-prices"]').text()).toContain('Option prices unavailable')
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe('')
+        expect(axiosMock.post).toHaveBeenCalledTimes(1)
     })
 
     it('honors freshness for newly discovered sparse chains', async () => {
