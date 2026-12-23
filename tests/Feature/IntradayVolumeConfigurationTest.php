@@ -5,7 +5,6 @@ namespace Tests\Feature;
 use App\Models\IntradayOptionVolume;
 use App\Support\IntradayVolumeStore;
 use Illuminate\Support\Facades\DB;
-use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
@@ -48,7 +47,7 @@ class IntradayVolumeConfigurationTest extends TestCase
     public function test_missing_worker_connection_cannot_fall_back_to_web(): void
     {
         config(['database.intraday_volume_connection' => 'intraday_worker']);
-        $this->expectException(InvalidArgumentException::class);
+        $this->expectException(RuntimeException::class);
         (new IntradayOptionVolume)->getConnection();
     }
 
@@ -69,10 +68,14 @@ class IntradayVolumeConfigurationTest extends TestCase
     }
 
     #[DataProvider('invalidSettings')]
-    public function test_invalid_opt_in_is_refused_before_connecting(string $key, string $value): void
+    public function test_invalid_opt_in_is_refused_only_when_accessing_volumes(string $key, string $value): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->configuration([$key => $value]);
+        $database = $this->configuration([$key => $value]);
+        $this->assertArrayNotHasKey('intraday_worker', $database['connections']);
+        config(['database.intraday_volume_connection' => $database['intraday_volume_connection']]);
+        $this->assertSame('healthy:invalid', IntradayVolumeStore::cacheKey('healthy'));
+        $this->expectException(RuntimeException::class);
+        IntradayVolumeStore::connection();
     }
 
     public static function invalidSettings(): array
@@ -81,6 +84,7 @@ class IntradayVolumeConfigurationTest extends TestCase
             ['DB_CONNECTION', 'intraday_worker'],
             ['INTRADAY_VOLUME_DB_CONNECTION', ''],
             ['INTRADAY_VOLUME_DB_CONNECTION', 'false'],
+            ['INTRADAY_VOLUME_DB_CONNECTION', 'null'],
             ['INTRADAY_VOLUME_DB_CONNECTION', 'mysql'],
             ['INTRADAY_VOLUME_DB_CONNECTION', 'intraday_wroker'],
             ['INTRADAY_VOLUME_DB_HOST', ''],

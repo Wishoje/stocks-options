@@ -176,4 +176,44 @@ class IntradayVolatilityTest extends TestCase
         $this->assertSame($data['summary'], $export['items'][0]['summary']['intraday_volatility']['latest']);
         Bus::assertNothingDispatched();
     }
+
+    public function test_unavailable_worker_is_distinct_from_empty_and_recovers_without_poisoning_reads_or_exports(): void
+    {
+        $user = (new User)->forceFill(['id' => 789, 'trial_ends_at' => now()->addDay()]);
+        $user->setRelation('subscriptions', collect());
+        Sanctum::actingAs($user);
+        $this->seedCapture();
+        $url = '/api/intraday/volatility?symbol=SPY&session=2026-10-02&expiry=2026-10-09';
+        $this->getJson($url)->assertOk()->assertJsonPath('status', 'recorded');
+        config([
+            'database.intraday_volume_connection' => 'intraday_worker',
+            'database.connections.intraday_worker' => ['driver' => 'sqlite', 'database' => ':memory:'],
+        ]);
+        $this->getJson($url)->assertStatus(503)->assertHeader('Retry-After', '5')
+            ->assertJsonPath('schema_version', 'intraday-volatility.v1')
+            ->assertJsonPath('status', 'unavailable')->assertJsonPath('symbol', 'SPY')
+            ->assertJsonPath('session', '2026-10-02')->assertJsonPath('expiry', '2026-10-09')
+            ->assertJsonPath('summary', null)->assertJsonPath('readings', [])->assertJsonPath('expiries', [])
+            ->assertDontSee('SQLSTATE')->assertDontSee('intraday_worker');
+        $export = app(AiExportBuilder::class)->build(['SPY'], ['intraday_volatility'], '14d')['items'][0];
+        $this->assertFalse($export['intraday_volatility']['ok']);
+        $this->assertSame(503, $export['intraday_volatility']['status']);
+        $this->assertNull($export['summary']['intraday_volatility']);
+
+        DB::usingConnection('intraday_worker', function (): void {
+            (require database_path('migrations/2025_10_31_074234_create_table_intraday_option_volumes.php'))->up();
+            $this->seedCapture(add: .1);
+        });
+        $this->getJson($url)->assertStatus(503);
+        $this->travel(6)->seconds();
+        $this->getJson($url)->assertOk()->assertJsonPath('status', 'recorded')->assertJsonPath('summary.iv', 36.5);
+
+        // A different cache miss during an outage must not hide a good hit.
+        DB::purge('intraday_worker');
+        $this->getJson('/api/intraday/volatility?symbol=QQQ')->assertStatus(503);
+        $this->getJson($url)->assertOk()->assertJsonPath('summary.iv', 36.5);
+        config(['database.intraday_volume_connection' => 'default']);
+        $this->getJson($url)->assertOk()->assertJsonPath('summary.iv', 26.5);
+        Bus::assertNothingDispatched();
+    }
 }

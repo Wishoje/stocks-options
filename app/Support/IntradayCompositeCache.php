@@ -2,6 +2,8 @@
 
 namespace App\Support;
 
+use App\Exceptions\UncachedIntradayResponse;
+use Closure;
 use Illuminate\Support\Facades\Cache;
 
 final class IntradayCompositeCache
@@ -16,6 +18,27 @@ final class IntradayCompositeCache
     public static function repricedKey(string $symbol, string $tradeDate): string
     {
         return IntradayVolumeStore::cacheKey("intraday:repricedGex:{$symbol}:{$tradeDate}");
+    }
+
+    public static function remember(string $key, int|array $ttl, Closure $build, ?array $lock = null): array
+    {
+        $complete = static function () use ($build): array {
+            $payload = $build();
+            if (($payload['iv_status'] ?? null) === 'unavailable') {
+                // Cache::flexible writes every returned value, even during a
+                // deferred refresh. Abort before it replaces a healthy entry.
+                throw new UncachedIntradayResponse($payload);
+            }
+
+            return $payload;
+        };
+        try {
+            return is_array($ttl)
+                ? Cache::flexible($key, $ttl, $complete, $lock)
+                : Cache::remember($key, $ttl, $complete);
+        } catch (UncachedIntradayResponse $response) {
+            return $response->payload;
+        }
     }
 
     public static function createdKey(string $cacheKey): string

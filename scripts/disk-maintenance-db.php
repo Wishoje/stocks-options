@@ -60,7 +60,9 @@ try {
     // database only. Rebuild the allowlist on every invocation, including
     // compact, in case a release switched after the initial inspection.
     $tables = ['option_snapshots', 'calculator_expiry_publication_rows'];
-    $volumesOnDefault = config('database.intraday_volume_connection') === 'default';
+    // The private bridge also runs against pre-routing releases. Only an
+    // absent key or the literal default selector admits the web table.
+    $volumesOnDefault = config('database.intraday_volume_connection', 'default') === 'default';
     if ($volumesOnDefault) {
         $tables[] = 'intraday_option_volumes';
     }

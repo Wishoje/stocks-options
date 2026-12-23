@@ -62,6 +62,38 @@ class IntradayStrikesCacheTest extends MySqlTestCase
         );
     }
 
+    public function test_failed_iv_preserves_strike_totals_and_never_replaces_a_healthy_cache(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-03-18 15:00:00', 'America/New_York'));
+        config([
+            'database.intraday_volume_connection' => 'intraday_worker',
+            'database.connections.intraday_worker' => ['driver' => 'sqlite', 'database' => ':memory:'],
+        ]);
+        $key = $this->cacheKey();
+        $repriced = IntradayCompositeCache::repricedKey('SPY', MarketDataScenario::DATE);
+        $url = '/api/intraday/strikes?symbol=SPY';
+        $this->getJson($url)->assertOk()->assertJsonPath('iv_status', 'unavailable')
+            ->assertJsonPath('totals.call_vol', 100)->assertJsonStructure(['items' => [['net_gex_live', 'net_gex_delta']]]);
+        $this->getJson('/api/intraday/repriced-gex-by-strike?symbol=SPY')
+            ->assertOk()->assertJsonPath('iv_status', 'unavailable')->assertJsonStructure(['items']);
+        $this->assertFalse(Cache::has($key));
+        $this->assertFalse(Cache::has(IntradayCompositeCache::createdKey($key)));
+        $this->assertFalse(Cache::has($repriced));
+
+        $healthy = ['asof' => '2026-03-18 18:50:00', 'totals' => ['call_vol' => 77], 'items' => []];
+        Cache::put($key, $healthy, 3600);
+        Cache::put(IntradayCompositeCache::createdKey($key), 0, 3600);
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 77);
+        $this->assertSame($healthy, Cache::get($key));
+        $this->assertSame(0, Cache::get(IntradayCompositeCache::createdKey($key)));
+
+        DB::connection('intraday_worker')->statement('CREATE TABLE intraday_option_volumes (symbol TEXT, strike_price REAL, captured_at TEXT, implied_volatility REAL)');
+        Carbon::setTestNow(now()->addSeconds(6));
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 77);
+        $this->assertSame(100, Cache::get($key)['totals']['call_vol']);
+        $this->assertArrayNotHasKey('iv_status', Cache::get($key));
+    }
+
     public function test_market_hours_serves_stale_immediately_and_only_the_lock_owner_refreshes(): void
     {
         Carbon::setTestNow(Carbon::parse('2026-03-18 15:00:00', 'America/New_York'));

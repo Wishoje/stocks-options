@@ -144,6 +144,22 @@ describe('Dashboard intraday ingestion freshness', () => {
     expect(pulls()).toHaveLength(0)
   })
 
+  it('labels fallback IV and retries on the normal tick without caching it or triggering a pull', async () => {
+    strikesResponse = () => Promise.resolve(response(strikes({ iv_status: 'unavailable' })))
+    const wrapper = await mountIntraday()
+
+    expect(wrapper.text()).toContain('Repriced GEX uses 20% IV')
+    expect(wrapper.vm.intradayLevels.call_volume_total).toBe(120)
+    expect(wrapper.vm.cacheIntraday.has('SPY')).toBe(false)
+
+    strikesResponse = () => Promise.resolve(response(strikes()))
+    await advance(30_000)
+    expect(calls('/api/intraday/strikes')).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('Repriced GEX uses 20% IV')
+    expect(wrapper.vm.cacheIntraday.has('SPY')).toBe(true)
+    expect(pulls()).toHaveLength(0)
+  })
+
   it('keeps market-session state unknown while the first intraday summary is pending', async () => {
     let resolveSummary
     summaryResponse = () => new Promise(resolve => { resolveSummary = resolve })

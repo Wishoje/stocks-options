@@ -131,6 +131,15 @@ describe('Intraday IV and skew', () => {
     axios.get.mockResolvedValueOnce({ data }); await w.findAll('button').find(b => b.text() === 'Refresh IV & skew').trigger('click'); await flushPromises()
     expect(w.find('.iv-metrics').exists()).toBe(true)
   })
+  it('keeps the last good readings when a refresh reports temporary unavailability', async () => {
+    const data = fixture()
+    axios.get.mockResolvedValueOnce({ data }).mockRejectedValueOnce({ response: { status: 503, data: { status: 'unavailable' } } })
+    const w = render(data.symbol); await flushPromises()
+    await w.findAll('button').find(b => b.text() === 'Refresh IV & skew').trigger('click'); await flushPromises()
+    expect(w.get('[role=alert]').text()).toContain('IV and skew are temporarily unavailable.')
+    expect(w.get('[role=alert]').text()).toContain('Showing the last loaded readings.')
+    expect(w.get('[data-testid=iv-level]').text()).toBe('22.00%')
+  })
   it('supports empty sessions and a single reading without claiming a session change', async () => {
     const data = fixture(); data.readings = data.readings.slice(0, 1)
     axios.get.mockResolvedValueOnce({ data }); const w = render(data.symbol); await flushPromises()

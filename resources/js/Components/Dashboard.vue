@@ -2516,7 +2516,9 @@ async function refreshIntraday({ force = false } = {}) {
 
   // 1) Use in-memory cache if recent and not forced
   const cached = cacheIntraday.get(sym)
-  if (!force && cached && now - cached.t < INTRADAY_TTL_MS) {
+  const retryIv = intradayDataSymbol.value === sym && intradayLevels.value?.intraday_snapshot_meta?.iv_status === 'unavailable'
+  if (!force && !retryIv && cached && now - cached.t < INTRADAY_TTL_MS) {
+    intradayRefreshNotice.value = ''
     if (!intradayLevels.value) intradayLevels.value = {}
     Object.assign(intradayLevels.value, cached.payload)
     intradayDataSymbol.value = sym
@@ -2588,7 +2590,8 @@ async function refreshIntraday({ force = false } = {}) {
         else scheduleIntradayPendingRetry(sym)
         return
       }
-      intradayRefreshNotice.value = ''
+      const ivUnavailable = compData.iv_status === 'unavailable'
+      intradayRefreshNotice.value = ivUnavailable ? 'Intraday IV is temporarily unavailable. Repriced GEX uses 20% IV.' : ''
       const rawStrikeRows = Array.isArray(compData.items) ? compData.items : []
       const totals = compData.totals && typeof compData.totals === 'object' ? compData.totals : {}
       const snapshotMeta = Object.fromEntries(Object.entries(compData).filter(([field]) => field !== 'items'))
@@ -2621,6 +2624,7 @@ async function refreshIntraday({ force = false } = {}) {
       // normal 30-second refresh interval.
       if (responseMeta.snapshotAvailable) {
         clearIntradayPendingRetry()
+        if (ivUnavailable) return
         cacheIntraday.set(sym, {
           t: Date.now(),
           asof: responseMeta.sourceAsOf,
