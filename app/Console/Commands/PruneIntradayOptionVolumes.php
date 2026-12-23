@@ -3,8 +3,8 @@
 namespace App\Console\Commands;
 
 use App\Console\Commands\Concerns\LocksCommandProcess;
+use App\Support\IntradayVolumeStore;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
 
 class PruneIntradayOptionVolumes extends Command
 {
@@ -28,14 +28,15 @@ class PruneIntradayOptionVolumes extends Command
 
         $deleted = 0;
         $lastId = 0;
-        $table = DB::table('intraday_option_volumes');
+        $connection = IntradayVolumeStore::connection();
+        $table = $connection->table(IntradayVolumeStore::TABLE);
         $highestId = (int) (clone $table)->max('id');
         if (! (clone $table)->where('captured_at', '<', $cutoff)->exists()) {
             $this->info('Deleted 0 rows total.');
 
             return self::SUCCESS;
         }
-        if ($table->getConnection()->getDriverName() === 'mysql') {
+        if ($connection->getDriverName() === 'mysql') {
             // Read the next page in primary-key order, even if the optimizer
             // underestimates how many rows are older than the cutoff.
             $table->forceIndex('PRIMARY');
@@ -57,7 +58,7 @@ class PruneIntradayOptionVolumes extends Command
             // Never pass 10,000 IN values to a single MySQL DELETE.
             $dense = $lastId - $firstId + 1 === count($ids);
             foreach ($dense ? [$ids] : array_chunk($ids, 500) as $page) {
-                $delete = DB::table('intraday_option_volumes');
+                $delete = $connection->table(IntradayVolumeStore::TABLE);
                 if ($dense) {
                     $delete->whereBetween('id', [$firstId, $lastId]);
                 } else {

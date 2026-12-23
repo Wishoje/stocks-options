@@ -1,8 +1,10 @@
 <?php
 
+use App\Support\IntradayVolumeStore;
+use Illuminate\Support\ConfigurationUrlParser;
 use Illuminate\Support\Str;
 
-return [
+$config = [
 
     /*
     |--------------------------------------------------------------------------
@@ -17,6 +19,8 @@ return [
     */
 
     'default' => env('DB_CONNECTION', 'sqlite'),
+
+    'intraday_volume_connection' => env('INTRADAY_VOLUME_DB_CONNECTION', 'default'),
 
     /*
     |--------------------------------------------------------------------------
@@ -200,3 +204,63 @@ return [
     ],
 
 ];
+
+// Register the dedicated connection only on explicit opt-in. Never inherit
+// DB_URL, DB_SOCKET, credentials or a local MySQL endpoint from the default.
+if ($config['default'] === IntradayVolumeStore::WORKER) {
+    throw new InvalidArgumentException('intraday_worker cannot be the application default connection.');
+}
+if ($config['intraday_volume_connection'] === 'default') {
+    return $config;
+}
+if ($config['intraday_volume_connection'] !== IntradayVolumeStore::WORKER) {
+    throw new InvalidArgumentException('INTRADAY_VOLUME_DB_CONNECTION must be default or intraday_worker.');
+}
+
+$main = (new ConfigurationUrlParser)->parseConfiguration($config['connections'][$config['default']]);
+$host = env('INTRADAY_VOLUME_DB_HOST');
+$port = env('INTRADAY_VOLUME_DB_PORT');
+$database = env('INTRADAY_VOLUME_DB_DATABASE');
+$username = env('INTRADAY_VOLUME_DB_USERNAME');
+$password = env('INTRADAY_VOLUME_DB_PASSWORD');
+$ca = env('INTRADAY_VOLUME_DB_SSL_CA');
+if (! is_string($host) || ! filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+    || ! preg_match('/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|127\.)/', $host)) {
+    throw new InvalidArgumentException('INTRADAY_VOLUME_DB_HOST must be a private IPv4 or loopback address.');
+}
+if (! is_string($port) || ! ctype_digit($port) || (int) $port < 1 || (int) $port > 65535) {
+    throw new InvalidArgumentException('INTRADAY_VOLUME_DB_PORT must be an explicit TCP port.');
+}
+if (! is_string($database) || ! preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $database)
+    || strcasecmp($database, $main['database']) === 0) {
+    throw new InvalidArgumentException('INTRADAY_VOLUME_DB_DATABASE must name a dedicated schema.');
+}
+if (! is_string($username) || trim($username) === '' || strcasecmp(trim($username), 'root') === 0
+    || ! is_string($password) || trim($password) === '') {
+    throw new InvalidArgumentException('A non-root INTRADAY_VOLUME_DB_USERNAME and INTRADAY_VOLUME_DB_PASSWORD are required.');
+}
+if ($ca !== null && (! is_string($ca) || ! is_file($ca) || ! is_readable($ca))) {
+    throw new InvalidArgumentException('INTRADAY_VOLUME_DB_SSL_CA must name a readable CA file when set.');
+}
+
+$config['connections'][IntradayVolumeStore::WORKER] = [
+    'driver' => 'mysql',
+    'host' => $host,
+    'port' => $port,
+    'database' => $database,
+    'username' => $username,
+    'password' => $password,
+    'charset' => 'utf8mb4',
+    'collation' => 'utf8mb4_unicode_ci',
+    'timezone' => '+00:00',
+    'prefix' => '',
+    'prefix_indexes' => true,
+    'strict' => true,
+    'engine' => null,
+    'options' => $ca === null ? [] : [
+        PDO::MYSQL_ATTR_SSL_CA => $ca,
+        PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
+    ],
+];
+
+return $config;

@@ -102,6 +102,52 @@ class IntradayFreshnessTest extends MySqlTestCase
         $this->assertDatabaseCount('intraday_option_volumes', 2);
     }
 
+    public function test_worker_chunk_failure_withholds_main_publication_and_retry_corrects_the_same_capture(): void
+    {
+        // Only the volume table exists on the second connection.
+        config(['database.connections.intraday_worker' => ['driver' => 'sqlite', 'database' => ':memory:']]);
+        DB::usingConnection('intraday_worker', static function (): void {
+            (require database_path('migrations/2025_10_31_074234_create_table_intraday_option_volumes.php'))->up();
+        });
+        config(['database.intraday_volume_connection' => 'intraday_worker', 'intraday_ingestion.chunk_size' => 1]);
+        $worker = DB::connection('intraday_worker');
+        $writes = 0;
+        $worker->beforeExecuting(static function (string $sql) use (&$writes): void {
+            if (str_starts_with($sql, 'insert') && ++$writes === 2) {
+                throw new RuntimeException('Fixture worker unavailable');
+            }
+        });
+        $this->seedExpiry();
+        $at = CarbonImmutable::now('UTC');
+        $this->travelTo($at->subMinutes(5));
+        $this->publishValues($at->subMinutes(5), $at->subMinutes(25));
+        $this->travelTo($at);
+        $before = $this->publishedSnapshot();
+        $client = Mockery::mock(PolygonClient::class);
+        $client->shouldReceive('intradayOptionVolumes')->twice()->with('SPY', '2026-09-11')
+            ->andReturn($this->snapshot($at, $at->subMinutes(20)));
+        $this->app->instance(PolygonClient::class, $client);
+
+        $failure = null;
+        try {
+            (new FetchPolygonIntradayOptionsJob(['SPY']))->execute();
+        } catch (RuntimeException $exception) {
+            $failure = $exception;
+        }
+        $this->assertStringContainsString('Intraday refresh incomplete', $failure?->getMessage() ?? '');
+        $this->assertSame($before, $this->publishedSnapshot());
+        $this->assertSame(1, $worker->table('intraday_option_volumes')->count());
+        $this->assertDatabaseCount('intraday_option_volumes', 0);
+
+        $this->assertSame('ok', (new FetchPolygonIntradayOptionsJob(['SPY']))->execute());
+        $this->assertSame(2, $worker->table('intraday_option_volumes')->count());
+        $this->assertDatabaseCount('intraday_option_volumes', 0);
+        $this->assertSame(2, DB::table('option_live_counters')->whereNotNull('strike')->count());
+        $this->assertSame(1, DB::table('option_live_counters')->whereNull('strike')->count());
+        $this->assertDatabaseCount('option_live_totals', 1);
+        $this->assertSame($at->subMinutes(20)->toIso8601String(), $this->freshness()->metadata('SPY', self::TRADE_DATE, true)['source_asof']);
+    }
+
     public function test_completion_window_is_exclusive_at_exactly_ninety_seconds_and_force_only_bypasses_completion(): void
     {
         $completed = CarbonImmutable::now('UTC');

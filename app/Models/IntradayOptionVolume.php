@@ -2,11 +2,12 @@
 
 namespace App\Models;
 
+use App\Support\IntradayVolumeStore;
 use Illuminate\Database\Eloquent\Model;
 
 class IntradayOptionVolume extends Model
 {
-    protected $table = 'intraday_option_volumes';
+    protected $table = IntradayVolumeStore::TABLE;
 
     protected $fillable = [
         'symbol',
@@ -43,4 +44,9 @@ class IntradayOptionVolume extends Model
         'change'          => 'decimal:6',
         'change_percent'  => 'decimal:6',
     ];
+
+    public function getConnectionName(): ?string
+    {
+        return IntradayVolumeStore::connectionName() ?? parent::getConnectionName();
+    }
 }

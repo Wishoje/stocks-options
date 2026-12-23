@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\IntradayVolatilityService;
+use App\Support\IntradayVolumeStore;
 use App\Support\Symbols;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -19,7 +20,7 @@ class IntradayVolatilityController extends Controller
         $symbol = Symbols::canon($validated['symbol']);
         $session = $validated['session'] ?? null;
         $expiry = $validated['expiry'] ?? null;
-        $key = 'intraday-volatility:v1:'.hash('sha256', json_encode([$symbol, $session, $expiry]));
+        $key = IntradayVolumeStore::cacheKey('intraday-volatility:v1:'.hash('sha256', json_encode([$symbol, $session, $expiry])));
         $payload = Cache::remember($key, 120, fn () => app(IntradayVolatilityService::class)->build($symbol, $session, $expiry));
 
         return response()->json($payload);

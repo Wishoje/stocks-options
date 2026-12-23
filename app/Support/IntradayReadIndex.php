@@ -2,14 +2,13 @@
 
 namespace App\Support;
 
-use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use RuntimeException;
 
 /** Explicit, additive-only index rollout. Never called by a migration. */
 final class IntradayReadIndex
 {
-    public const TABLE = 'intraday_option_volumes';
+    public const TABLE = IntradayVolumeStore::TABLE;
 
     public const NAME = 'idx_intraday_symbol_capture_strike';
 
@@ -33,7 +32,7 @@ final class IntradayReadIndex
     /** SELECT-only inspection, including a time- and row-bounded actual count. */
     public function inspect(): array
     {
-        $connection = DB::connection();
+        $connection = IntradayVolumeStore::connection();
         if ($connection->getDriverName() !== 'mysql') {
             throw new RuntimeException('The intraday index rollout requires MySQL 8 and InnoDB.');
         }
@@ -129,7 +128,7 @@ final class IntradayReadIndex
         if ($databaseFreeBytes < $report['required_database_free_bytes']) {
             throw new RuntimeException('Reported database-host free space is below the bounded rollout requirement.');
         }
-        $connection = DB::connection();
+        $connection = IntradayVolumeStore::connection();
         if ($connection->transactionLevel() !== 0) {
             throw new RuntimeException('Index DDL must not run inside an application transaction.');
         }

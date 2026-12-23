@@ -3,12 +3,11 @@
 namespace App\Services;
 
 use App\Support\IntradayReadIndex;
+use App\Support\IntradayVolumeStore;
 use App\Support\MarketSession;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 class IntradayVolatilityService
 {
@@ -120,12 +119,13 @@ class IntradayVolatilityService
 
     private function query(): Builder
     {
-        $query = DB::table('intraday_option_volumes');
-        if (DB::connection()->getDriverName() === 'mysql') {
+        $connection = IntradayVolumeStore::connection();
+        $query = $connection->table(IntradayVolumeStore::TABLE);
+        if ($connection->getDriverName() === 'mysql') {
             // MySQL can prefer the expiry-only index and scan every symbol's history.
             // Reuse the existing additive read index; do not perform DDL on a web request.
-            $key = 'intraday-volatility:index:'.hash('sha256', DB::connection()->getDatabaseName());
-            $index = Cache::remember($key, 3600, fn () => Schema::hasIndex('intraday_option_volumes', IntradayReadIndex::NAME)
+            $key = IntradayVolumeStore::cacheKey('intraday-volatility:index:'.hash('sha256', $connection->getDatabaseName()));
+            $index = Cache::remember($key, 3600, fn () => $connection->getSchemaBuilder()->hasIndex(IntradayVolumeStore::TABLE, IntradayReadIndex::NAME)
                 ? IntradayReadIndex::NAME : 'intraday_option_volumes_symbol_index');
             $query->forceIndex($index);
         }

@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Exceptions\WorkRunRateLimited;
 use App\Support\IntradayCompositeCache;
 use App\Support\IntradayFreshness;
+use App\Support\IntradayVolumeStore;
 use App\Support\Market;
 use App\Support\MarketSession;
 use App\Support\OptionLiveTotalsRepository;
@@ -16,7 +17,6 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Schema;
 use Throwable;
 
 class IntradayController extends Controller
@@ -592,7 +592,7 @@ class IntradayController extends Controller
         $preferredTradeDate = $this->tradingDate(now());
         $tradeDate = $this->resolveTradeDate($symbol, $preferredTradeDate);
 
-        $cacheKey = "intraday:repricedGex:{$symbol}:{$tradeDate}";
+        $cacheKey = IntradayCompositeCache::repricedKey($symbol, $tradeDate);
         $data = Cache::remember($cacheKey, now()->addSeconds(self::REPRICED_CACHE_SECONDS), function () use ($symbol) {
             // build 'byK' minimal with OI
             $eodOi = $this->eodOiByStrike($symbol);
@@ -736,22 +736,22 @@ class IntradayController extends Controller
             return [];
         }
 
-        if (! Schema::hasTable('intraday_option_volumes')) {
+        if (! IntradayVolumeStore::hasTable()) {
             return [];
         }
 
         $bucket = now('UTC')->format('YmdHi');
-        $cacheKey = "intraday:ivByStrike:{$symbol}:{$bucket}";
+        $cacheKey = IntradayVolumeStore::cacheKey("intraday:ivByStrike:{$symbol}:{$bucket}");
 
         return Cache::remember($cacheKey, now()->addSeconds(self::IV_CACHE_SECONDS), function () use ($symbol) {
             // Use a tighter lookback so SPY/QQQ scans don't overwhelm DB under load.
             $since = now()->subMinutes(self::IV_LOOKBACK_MINUTES);
 
-            $rows = DB::table('intraday_option_volumes')
+            $rows = IntradayVolumeStore::connection()->table(IntradayVolumeStore::TABLE)
                 ->where('symbol', $symbol)
                 ->where('captured_at', '>=', $since)
                 ->whereNotNull('implied_volatility')
-                ->select('strike_price as strike', DB::raw('AVG(implied_volatility) as iv'))
+                ->selectRaw('strike_price as strike, AVG(implied_volatility) as iv')
                 ->groupBy('strike_price')
                 ->get();
 

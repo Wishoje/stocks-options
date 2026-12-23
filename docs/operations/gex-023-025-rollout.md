@@ -8,9 +8,9 @@ The web/MySQL release is `/home/forge/gexoptions.com/current`. The worker releas
 
 ## Phase 1: additive index
 
-1. Record backup identifier, completion time, scope and restore procedure. Verify fresh free space on the database data/temp filesystems, not the worker disk. Check for long transactions and metadata-lock waits.
+1. Confirm the effective [intraday volume connection](intraday-volume-worker.md) on both releases. Record backup identifier, completion time, scope and restore procedure for the selected database. Check free space on its data and temp filesystems, long transactions and metadata-lock waits. Use worker measurements when `intraday_worker` is selected and web measurements in default mode.
 2. Deploy the reviewed code with new behavior flags disabled. Allow the normal web migration step to create the additive health tables. Do not enable tracking before both releases and the schema are ready.
-3. On the web/MySQL host, run `php8.3 artisan gex:indexes:intraday`. This is read-only. Review row count, schema, existing index and disk admission results.
+3. From the current release, run `php8.3 artisan gex:indexes:intraday`. This read-only check follows the selected volume connection. Review row count, schema, existing index and disk admission results.
 4. Only after preflight, apply with a 120-second outer deadline:
 
    ```bash

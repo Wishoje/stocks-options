@@ -10,7 +10,12 @@ final class IntradayCompositeCache
 
     public static function key(string $symbol, string $tradeDate): string
     {
-        return "intraday:strikesComposite:{$symbol}:{$tradeDate}";
+        return IntradayVolumeStore::cacheKey("intraday:strikesComposite:{$symbol}:{$tradeDate}");
+    }
+
+    public static function repricedKey(string $symbol, string $tradeDate): string
+    {
+        return IntradayVolumeStore::cacheKey("intraday:repricedGex:{$symbol}:{$tradeDate}");
     }
 
     public static function createdKey(string $cacheKey): string
@@ -43,7 +48,7 @@ final class IntradayCompositeCache
     public static function markPublished(string $symbol, string $tradeDate): void
     {
         $cacheKey = self::key($symbol, $tradeDate);
-        Cache::forget('intraday:repricedGex:'.$symbol.':'.$tradeDate);
+        Cache::forget(self::repricedKey($symbol, $tradeDate));
 
         // Keep the last complete payload available to users. Moving only the
         // freshness marker back makes the next request serve it immediately
