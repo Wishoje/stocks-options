@@ -22,6 +22,7 @@ Use separate MySQL usernames even if both appear to come from loopback. On each 
 | `INTRADAY_VOLUME_DB_CONNECTION` | Exactly `intraday_worker`. Leave unset or set to `default` for web routing. |
 | `INTRADAY_VOLUME_DB_HOST` | Explicit loopback IPv4 for this setup. The parser also accepts RFC 1918 IPv4. |
 | `INTRADAY_VOLUME_DB_PORT` | Explicit TCP port from 1 to 65535. Use the forwarded port on web and the local MySQL port on worker. |
+| `INTRADAY_VOLUME_DB_READ_TIMEOUT` | Set `2` on web and `30` for local worker processes, including scheduled jobs. Accepts whole seconds from 1 to 30. Omission defaults to 2. An empty or invalid value makes the selected worker unavailable. |
 | `INTRADAY_VOLUME_DB_DATABASE` | Same dedicated schema on both hosts, distinct from effective main. Use letters, digits, hyphens or underscores. |
 | `INTRADAY_VOLUME_DB_USERNAME` | Host-specific non-root login with the grants above. |
 | `INTRADAY_VOLUME_DB_PASSWORD` | Required private value for that login. |
@@ -37,7 +38,7 @@ Use separate MySQL usernames even if both appear to come from loopback. On each 
    export APP_CONFIG_CACHE=bootstrap/cache/candidate-config.php
    test ! -e "$APP_CONFIG_CACHE" || exit 1
    check_volumes() {
-     php8.3 artisan tinker --execute='dump(app()->configurationIsCached(), config("database.intraday_volume_connection"), DB::connection()->getName(), \App\Support\IntradayVolumeStore::connection()->getName(), \App\Support\IntradayVolumeStore::hasTable());'
+     php8.3 artisan tinker --execute='dump(app()->configurationIsCached(), config("database.intraday_volume_connection"), DB::connection()->getName(), \App\Support\IntradayVolumeStore::connection()->getName(), \App\Support\IntradayVolumeStore::hasTable(), config("database.connections.intraday_worker.read_timeout"));'
    }
    check_volumes
    php8.3 artisan config:cache
@@ -45,7 +46,7 @@ Use separate MySQL usernames even if both appear to come from loopback. On each 
    php8.3 artisan gex:indexes:intraday
    ```
 
-3. Require `false` then `true` for the cache flag. Both checks must report `intraday_worker`, the original main connection name, `intraday_worker` and `true` for table presence. Check a known capture or a verified empty table through each account and confirm the same target and indexes. Validate a separate `default` rollback candidate too. Neither `/up` nor a successful cache build proves worker readiness. An invalid selector or setting leaves the worker unavailable while unrelated routes continue to boot. Abort on any discrepancy. Keep the last-good environment and cache pair intact.
+3. Require `false` then `true` for the cache flag. Both checks must report `intraday_worker`, the original main connection name, `intraday_worker`, `true` for table presence and the host's read timeout (web 2, worker 30). Check a known capture or a verified empty table through each account and confirm the same target and indexes. Validate a separate `default` rollback candidate too. Neither `/up` nor a successful cache build proves worker readiness. An invalid selector or setting leaves the worker unavailable while unrelated routes continue to boot. Abort on any discrepancy. Keep the last-good environment and cache pair intact.
 4. Protect generated caches as credentials. Promote only the corresponding host's verified environment and matching cache into its intended inactive release path. Verify the effective paths under the service environment without relying on the staging shell. Never rebuild a live cache in place to try candidate settings.
 
 ## Coordinated activation
@@ -59,9 +60,11 @@ Use separate MySQL usernames even if both appear to come from loopback. On each 
 
 - Record the first ordinary successful scheduled refresh with a **new observed worker write**. Match the symbol, capture time, request and any correction to advancing main counters, totals and completion state. Check the frozen web copy is unchanged and the old name remains absent. A warm cache, empty weekend or successful process exit cannot establish a write. Keep verification open through the next active session if necessary.
 - Compare a known symbol and expiry in strikes and volatility with stored captures after the usual one-minute settling interval. Preserve provider delay, one-minute checks and normal polling. Distinguish source, capture and completion clocks. Check fresh reads after the selected cache keys refresh. Inspect queue retries, `ingestError`, `intradayTableFull`, `publicationWithheld`, `intraday.volume_read_unavailable`, tunnel health, disk and memory.
-- Only worker sockets use two-second connect and read inactivity limits. Laravel can retry a lost query once, so a silent read can take about four seconds. These are per-attempt limits. Optional reads reuse healthy cache entries or back off locally for five seconds after failure. Cold strikes identify the existing 20% fallback with `iv_status=unavailable`. Volatility returns HTTP 503 with `status=unavailable` and `Retry-After: 5`. Neither result replaces healthy cached data.
+- The dedicated connection uses a two-second TCP connect timeout on both hosts. The host-specific read limit applies to socket inactivity, including the MySQL greeting and time waiting for statement results. Laravel may retry a lost read once. A stalled query on web can take about four seconds. Check actual high-percentile and maximum durations for contract chunks, prune pages and heavy-symbol IV and volatility reads. A timed-out statement may still be running on MySQL. Investigate slow operations before increasing any limits.
+- Healthy hits remain usable. Optional reads back off for five seconds on the affected host after connection or login failure. After a query failure only the affected read key backs off. Cold strikes and repriced GEX identify the existing 20% fallback with `iv_status=unavailable` and `no-store`. A separate five-second entry limits repeated builds. After a failed deferred refresh, the last good snapshot keeps its original age and the next build waits one fresh window (90 seconds during market hours). Publication clears both holds. Volatility returns HTTP 503 with `status=unavailable`, `no-store` and `Retry-After: 5`.
 - Failed ingestion withholds that symbol's publication. Bulk chunks already committed can remain visible to raw readers. Replaying the same `(contract_symbol, captured_at)` can update those rows. A fresh fetch usually has a new capture time. Investigate ambiguous commits before retrying or reversing the switch.
-- Observe the next ordinary `intraday:prune-option-volumes --hours=24 --batch=10000 --sleep-ms=25` on worker at 03:00 America/New_York. Check actual exit, cutoff, affected rows and surviving captures. Only rows strictly older than 24 hours at startup qualify. Wednesday's run retains Tuesday's regular session and rows at the cutoff. Later runs age them out normally. Do not run a second prune. Verify the 04:00 ET web disk plan excludes volumes and worker database compaction stays off.
+- Observe the next ordinary `intraday:prune-option-volumes --hours=24 --batch=10000 --sleep-ms=25` on worker at 03:00 America/New_York. Match the scheduled exit and surviving captures to the worker log event `intraday.volume_prune.completed` with `target=intraday_worker`, `cutoff_utc` and `affected_rows` (including zero). Each worker DELETE runs in a single-attempt transaction. If the connection drops, check for an uncertain commit, previously committed pages and missing completion evidence. Do not rerun the prune to verify it.
+- Only rows strictly older than 24 hours at startup qualify. Wednesday's run retains Tuesday's regular session and rows at the cutoff. Later runs age them out normally. Verify the 04:00 ET web disk plan excludes volumes and worker database compaction stays off.
 
 ## Rollback
 

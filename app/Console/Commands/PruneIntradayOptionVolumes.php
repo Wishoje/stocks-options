@@ -4,7 +4,9 @@ namespace App\Console\Commands;
 
 use App\Console\Commands\Concerns\LocksCommandProcess;
 use App\Support\IntradayVolumeStore;
+use Carbon\CarbonInterface;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Log;
 
 class PruneIntradayOptionVolumes extends Command
 {
@@ -29,12 +31,11 @@ class PruneIntradayOptionVolumes extends Command
         $deleted = 0;
         $lastId = 0;
         $connection = IntradayVolumeStore::connection();
+        $onWorker = $connection->getName() === IntradayVolumeStore::WORKER;
         $table = $connection->table(IntradayVolumeStore::TABLE);
         $highestId = (int) (clone $table)->max('id');
         if (! (clone $table)->where('captured_at', '<', $cutoff)->exists()) {
-            $this->info('Deleted 0 rows total.');
-
-            return self::SUCCESS;
+            return $this->completed($onWorker, $cutoff, 0);
         }
         if ($connection->getDriverName() === 'mysql') {
             // Read the next page in primary-key order, even if the optimizer
@@ -64,7 +65,12 @@ class PruneIntradayOptionVolumes extends Command
                 } else {
                     $delete->whereIntegerInRaw('id', $page);
                 }
-                $n = $delete->where('captured_at', '<', $cutoff)->delete();
+                $delete->where('captured_at', '<', $cutoff);
+                // Laravel can replay a statement after losing its reply outside
+                // a transaction. Commit each worker page once or surface failure.
+                $n = $onWorker
+                    ? $connection->transaction(fn () => $delete->delete(), 1)
+                    : $delete->delete();
                 $deleted += $n;
                 if ($n > 0 && $sleepMs > 0) {
                     usleep($sleepMs * 1000);
@@ -72,6 +78,18 @@ class PruneIntradayOptionVolumes extends Command
             }
         } while (count($ids) === $batch && $lastId < $highestId);
 
+        return $this->completed($onWorker, $cutoff, $deleted);
+    }
+
+    private function completed(bool $onWorker, CarbonInterface $cutoff, int $deleted): int
+    {
+        if ($onWorker) {
+            Log::info('intraday.volume_prune.completed', [
+                'target' => IntradayVolumeStore::WORKER,
+                'cutoff_utc' => $cutoff->toIso8601String(),
+                'affected_rows' => $deleted,
+            ]);
+        }
         $this->info("Deleted {$deleted} rows total.");
 
         return self::SUCCESS;

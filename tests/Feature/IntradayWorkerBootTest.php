@@ -21,7 +21,16 @@ class IntradayWorkerBootTest extends TestCase
             [['INTRADAY_VOLUME_DB_CONNECTION' => 'typo']],
             [['INTRADAY_VOLUME_DB_HOST' => '']],
             [['INTRADAY_VOLUME_DB_SSL_CA' => 'no-such-test-ca.pem']],
+            [['INTRADAY_VOLUME_DB_READ_TIMEOUT' => '30s']],
         ];
+    }
+
+    public function test_local_worker_timeout_is_retained_with_and_without_config_cache(): void
+    {
+        foreach ([false, true] as $cached) {
+            $result = $this->probe(['INTRADAY_VOLUME_DB_READ_TIMEOUT' => '30'], $cached, true);
+            $this->assertSame(30, $result['read_timeout']);
+        }
     }
 
     public function test_silent_loopback_socket_is_bounded_including_reconnect_and_restores_ini(): void
@@ -31,6 +40,7 @@ class IntradayWorkerBootTest extends TestCase
         try {
             $port = explode(':', stream_socket_get_name($socket, false))[1];
             $result = $this->probe(['INTRADAY_VOLUME_DB_PORT' => $port], true, true);
+            $this->assertSame(2, $result['read_timeout']);
             $this->assertGreaterThanOrEqual(1.8, $result['seconds']);
             $this->assertLessThan(6, $result['seconds']);
             $attempts = 0;
@@ -56,6 +66,7 @@ class IntradayWorkerBootTest extends TestCase
             'MAIL_MAILER' => 'array', 'LOG_CHANNEL' => 'null',
             'INTRADAY_VOLUME_DB_CONNECTION' => 'intraday_worker',
             'INTRADAY_VOLUME_DB_HOST' => '127.0.0.1', 'INTRADAY_VOLUME_DB_PORT' => '1',
+            'INTRADAY_VOLUME_DB_READ_TIMEOUT' => false,
             'INTRADAY_VOLUME_DB_DATABASE' => 'volume_test', 'INTRADAY_VOLUME_DB_USERNAME' => 'fixture',
             'INTRADAY_VOLUME_DB_PASSWORD' => bin2hex(random_bytes(16)), 'INTRADAY_VOLUME_DB_SSL_CA' => 'null',
         ];

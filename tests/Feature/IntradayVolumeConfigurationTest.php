@@ -28,6 +28,8 @@ class IntradayVolumeConfigurationTest extends TestCase
         $this->assertSame('mysql', $worker['driver']);
         $this->assertSame('10.1.2.3', $worker['host']);
         $this->assertSame('3310', $worker['port']);
+        $this->assertSame(2, $worker['read_timeout']);
+        $this->assertArrayNotHasKey('read_timeout', $database['connections']['mysql']);
         $this->assertSame('volume_test', $worker['database']);
         $this->assertSame('volume_fixture', $worker['username']);
         $this->assertNotSame($database['connections']['mysql']['password'], $worker['password']);
@@ -93,6 +95,13 @@ class IntradayVolumeConfigurationTest extends TestCase
             ['INTRADAY_VOLUME_DB_PORT', ''],
             ['INTRADAY_VOLUME_DB_PORT', '0'],
             ['INTRADAY_VOLUME_DB_PORT', '65536'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', ''],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', 'null'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', 'true'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', '0'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', '-1'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', '2.5'],
+            ['INTRADAY_VOLUME_DB_READ_TIMEOUT', '31'],
             ['INTRADAY_VOLUME_DB_DATABASE', ''],
             ['INTRADAY_VOLUME_DB_DATABASE', 'url_main_test'],
             ['INTRADAY_VOLUME_DB_DATABASE', 'volume_test;host=localhost'],
@@ -115,6 +124,7 @@ class IntradayVolumeConfigurationTest extends TestCase
             'INTRADAY_VOLUME_DB_CONNECTION' => 'intraday_worker',
             'INTRADAY_VOLUME_DB_HOST' => '10.1.2.3',
             'INTRADAY_VOLUME_DB_PORT' => '3310',
+            'INTRADAY_VOLUME_DB_READ_TIMEOUT' => '2',
             'INTRADAY_VOLUME_DB_DATABASE' => 'volume_test',
             'INTRADAY_VOLUME_DB_USERNAME' => 'volume_fixture',
             'INTRADAY_VOLUME_DB_PASSWORD' => bin2hex(random_bytes(16)),

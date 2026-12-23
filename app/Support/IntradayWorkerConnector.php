@@ -9,7 +9,7 @@ use RuntimeException;
 
 final class IntradayWorkerConnector extends MySqlConnector
 {
-    public const TIMEOUT_SECONDS = 2;
+    private const CONNECT_TIMEOUT_SECONDS = 2;
 
     public static function make(array $config, string $name): MySqlConnection
     {
@@ -24,15 +24,16 @@ final class IntradayWorkerConnector extends MySqlConnector
     {
         // mysqlnd copies this value into the socket when PDO opens it. The
         // connect timeout alone cannot bound a silent forwarded handshake.
+        $readTimeout = $config['read_timeout'] ?? 2;
         $previous = extension_loaded('mysqlnd') && function_exists('ini_set')
-            ? ini_set('mysqlnd.net_read_timeout', (string) self::TIMEOUT_SECONDS)
+            ? ini_set('mysqlnd.net_read_timeout', (string) $readTimeout)
             : false;
         if ($previous === false) {
             throw new RuntimeException('Intraday worker requires a configurable mysqlnd read timeout.');
         }
         try {
             // Do not multiply Laravel's one query retry by a connector retry.
-            $options[PDO::ATTR_TIMEOUT] = self::TIMEOUT_SECONDS;
+            $options[PDO::ATTR_TIMEOUT] = self::CONNECT_TIMEOUT_SECONDS;
 
             return $this->createPdoConnection($dsn, $config['username'], $config['password'], $options);
         } finally {

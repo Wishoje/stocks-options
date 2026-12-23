@@ -25,6 +25,7 @@ echo json_encode([
     'cached' => $app->configurationIsCached(),
     'health' => $health->getStatusCode(),
     'registered' => config('database.connections.'.IntradayVolumeStore::WORKER) !== null,
+    'read_timeout' => config('database.connections.intraday_worker.read_timeout'),
     'status' => $response->getStatusCode(),
     'result' => $response->getData(true)['status'],
     'restored' => ini_get('mysqlnd.net_read_timeout') === $before,

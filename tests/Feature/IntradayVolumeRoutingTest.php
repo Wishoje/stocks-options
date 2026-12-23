@@ -15,6 +15,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use ReflectionMethod;
 use Tests\MySqlTestCase;
 
@@ -106,7 +107,14 @@ class IntradayVolumeRoutingTest extends MySqlTestCase
         $writer->ingest($this->contract(), 'older', now()->subDays(2));
         DB::statement('CREATE TABLE intraday_option_volumes (id INTEGER PRIMARY KEY, captured_at TEXT)');
         DB::table('intraday_option_volumes')->insert(['id' => 1, 'captured_at' => '2026-12-20 00:00:00']);
+        Log::spy();
         $this->artisan('intraday:prune-option-volumes --sleep-ms=0')->expectsOutput('Deleted 2 rows total.')->assertSuccessful();
+        $this->artisan('intraday:prune-option-volumes --sleep-ms=0')->expectsOutput('Deleted 0 rows total.')->assertSuccessful();
+        foreach ([2, 0] as $count) {
+            Log::shouldHaveReceived('info')->with('intraday.volume_prune.completed', [
+                'target' => 'intraday_worker', 'cutoff_utc' => '2026-12-22T08:00:00+00:00', 'affected_rows' => $count,
+            ])->once();
+        }
         $this->assertSame(['boundary', 'tuesday'], IntradayOptionVolume::orderBy('id')->pluck('request_id')->all());
         $this->assertSame(1, DB::table('intraday_option_volumes')->count());
     }

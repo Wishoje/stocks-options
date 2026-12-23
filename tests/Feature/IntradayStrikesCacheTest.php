@@ -132,6 +132,86 @@ class IntradayStrikesCacheTest extends MySqlTestCase
             ->assertJsonPath('totals.call_vol', 200);
     }
 
+    public function test_outage_bounds_cold_and_deferred_rebuilds_without_resetting_the_snapshot_age(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-03-18 15:00:00', 'America/New_York'));
+        config([
+            'database.intraday_volume_connection' => 'intraday_worker',
+            'database.connections.intraday_worker' => ['driver' => 'sqlite', 'database' => ':memory:'],
+        ]);
+        $key = $this->cacheKey();
+        $url = '/api/intraday/strikes?symbol=SPY';
+        DB::table('option_live_counters')->where('symbol', 'SPY')->update(['asof' => '2026-03-18 18:50:00']);
+        $builds = 0;
+        DB::connection()->beforeExecuting(function (string $sql) use (&$builds): void {
+            if (str_contains($sql, 'SUM(volume) as vol')) {
+                $builds++;
+            }
+        });
+
+        $cold = $this->getJson($url)->assertOk()->assertJsonPath('iv_status', 'unavailable');
+        $this->assertTrue($cold->headers->hasCacheControlDirective('no-store'));
+        Carbon::setTestNow(now()->addSeconds(2));
+        $again = $this->getJson($url)->assertOk()->assertJsonPath('iv_status', 'unavailable');
+        $this->assertTrue($again->headers->hasCacheControlDirective('no-store'));
+        $this->assertSame(1, $builds);
+        $this->assertFalse(Cache::has($key));
+        $this->assertFalse(Cache::has(IntradayCompositeCache::createdKey($key)));
+
+        IntradayCompositeCache::markPublished('SPY', MarketDataScenario::DATE);
+        $this->setSpyCallVolumePerStrike(100);
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 200);
+        $this->assertSame(2, $builds);
+        $worker = DB::connection('intraday_worker');
+        $create = 'CREATE TABLE intraday_option_volumes (symbol TEXT, strike_price REAL, captured_at TEXT, implied_volatility REAL)';
+        $worker->statement($create);
+        Carbon::setTestNow(now()->addSeconds(6));
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('iv_status');
+        $this->assertSame(3, $builds);
+        $healthy = Cache::get($key);
+        $created = Cache::get(IntradayCompositeCache::createdKey($key));
+        DB::purge('intraday_worker');
+        $this->setSpyCallVolumePerStrike(150);
+        Carbon::setTestNow(now()->addSeconds(91));
+        $stale = $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 200);
+        $this->assertSame(4, $builds);
+        Carbon::setTestNow(now()->addSeconds(7));
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 200)
+            ->assertJsonPath('stale_seconds', $stale->json('stale_seconds') + 7);
+        $this->assertSame(4, $builds);
+        $this->assertSame($healthy, Cache::get($key));
+        $this->assertSame($created, Cache::get(IntradayCompositeCache::createdKey($key)));
+
+        DB::connection('intraday_worker')->statement($create);
+        Carbon::setTestNow(now()->addSeconds(84));
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 200);
+        $this->getJson($url)->assertOk()->assertJsonPath('totals.call_vol', 300);
+        $this->assertSame(5, $builds);
+    }
+
+    public function test_publication_clears_both_degraded_repriced_and_stale_composite_holds(): void
+    {
+        config(['database.intraday_volume_connection' => 'intraday_worker',
+            'database.connections.intraday_worker' => ['driver' => 'sqlite', 'database' => ':memory:']]);
+        $repriced = IntradayCompositeCache::repricedKey('SPY', MarketDataScenario::DATE);
+        $key = $this->cacheKey();
+        $bad = ['items' => [], 'iv_status' => 'unavailable'];
+        $good = ['items' => [['strike' => 100]], 'asof' => '2026-03-18 20:55:00'];
+        $this->assertSame($bad, IntradayCompositeCache::remember($repriced, 90, fn () => $bad));
+        $this->assertSame($bad, IntradayCompositeCache::remember($repriced, 90, fn () => $this->fail('Repriced outage rebuilt twice')));
+        $this->assertFalse(Cache::has($repriced));
+        Cache::put($key, $good, 3600);
+        Cache::put(IntradayCompositeCache::createdKey($key), 0, 3600);
+        $this->assertSame($good, IntradayCompositeCache::remember($key, [90, 3600], fn () => $bad));
+        app(\Illuminate\Support\Defer\DeferredCallbackCollection::class)->invoke();
+        IntradayCompositeCache::markPublished('SPY', MarketDataScenario::DATE);
+        $this->assertSame($good, IntradayCompositeCache::remember($repriced, 90, fn () => $good));
+        $new = ['items' => [['strike' => 200]], 'asof' => '2026-03-18 20:56:00'];
+        $this->assertSame($good, IntradayCompositeCache::remember($key, [90, 3600], fn () => $new));
+        app(\Illuminate\Support\Defer\DeferredCallbackCollection::class)->invoke();
+        $this->assertSame($new, Cache::get($key));
+    }
+
     public function test_closed_market_payload_stays_fresh_for_fifteen_minutes_then_refreshes_deferred(): void
     {
         $this->getJson('/api/intraday/strikes?symbol=SPY')

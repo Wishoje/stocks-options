@@ -218,6 +218,7 @@ if ($config['intraday_volume_connection'] !== IntradayVolumeStore::WORKER
 $main = (new ConfigurationUrlParser)->parseConfiguration($config['connections'][$config['default']]);
 $host = env('INTRADAY_VOLUME_DB_HOST');
 $port = env('INTRADAY_VOLUME_DB_PORT');
+$readTimeout = env('INTRADAY_VOLUME_DB_READ_TIMEOUT', '2');
 $database = env('INTRADAY_VOLUME_DB_DATABASE');
 $username = env('INTRADAY_VOLUME_DB_USERNAME');
 $password = env('INTRADAY_VOLUME_DB_PASSWORD');
@@ -225,6 +226,7 @@ $ca = env('INTRADAY_VOLUME_DB_SSL_CA');
 if (! is_string($host) || ! filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
     || ! preg_match('/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|127\.)/', $host)
     || ! is_string($port) || ! ctype_digit($port) || (int) $port < 1 || (int) $port > 65535
+    || ! is_string($readTimeout) || ! preg_match('/^([1-9]|[12][0-9]|30)$/D', $readTimeout)
     || ! is_string($database) || ! preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $database)
     || strcasecmp($database, $main['database']) === 0
     || ! is_string($username) || trim($username) === '' || strcasecmp(trim($username), 'root') === 0
@@ -238,6 +240,7 @@ $config['connections'][IntradayVolumeStore::WORKER] = [
     'driver' => 'mysql',
     'host' => $host,
     'port' => $port,
+    'read_timeout' => (int) $readTimeout,
     'database' => $database,
     'username' => $username,
     'password' => $password,

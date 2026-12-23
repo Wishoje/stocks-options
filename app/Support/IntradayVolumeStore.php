@@ -69,11 +69,17 @@ final class IntradayVolumeStore
         if ($cached !== null) {
             return $cached;
         }
-        $backoff = 'intraday:volumes:unavailable:'.hash('sha256', (string) gethostname());
-        if (Cache::has($backoff)) {
+        $hostBackoff = 'intraday:volumes:unavailable:'.hash('sha256', (string) gethostname());
+        $readBackoff = $hostBackoff.':'.hash('sha256', $key);
+        if (Cache::has($hostBackoff) || Cache::has($readBackoff)) {
             return null;
         }
+        $backoff = $hostBackoff;
         try {
+            // Open the lazy socket separately. Once connected, a slow query
+            // must not pause other symbols or other reads for this symbol.
+            self::connection()->getPdo();
+            $backoff = $readBackoff;
             $data = $read();
         } catch (RuntimeException $error) {
             // QueryException and PDOException may contain SQL or login details.
