@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\Cache;
 
 final class WallInteractionService
 {
+    private const PRICE_SCHEMA = 'wall-price-bars.v1';
+
     public function cutoff(?CarbonImmutable $now = null): CarbonImmutable
     {
         return ($now ?? CarbonImmutable::now('UTC'))->subSeconds(
@@ -25,9 +27,7 @@ final class WallInteractionService
     /** No HTTP, writes or queue fanout on a user request. */
     public function read(string $symbol, ?string $session, string $timeframe, array $observations): array
     {
-        $bundle = $session ? WallObservation::where('symbol', $symbol)->where('dataset', 'intraday_price_bars')
-            ->where('analysis_session', $session)->where('schema_version', 'wall-price-bars.v1')
-            ->orderByDesc('id')->first(['content_hash', 'payload_json', 'recorded_at']) : null;
+        $bundle = $session ? $this->latestPriceBundle($symbol, $session) : null;
         $payload = $bundle ? json_decode($bundle->payload_json, true, 512, JSON_THROW_ON_ERROR) : [];
         $result = (new WallInteractionDetector)->analyze($symbol, $session, $timeframe, $observations, $payload['bars'] ?? [], $this->cutoff());
         $result['price_evidence_hash'] = $bundle?->content_hash;
@@ -62,8 +62,11 @@ final class WallInteractionService
         }
         try {
             $checkedKey = 'walls:bars:checked:'.$symbol.':'.$session;
-            $bucket = intdiv($now->getTimestamp(), 300);
-            if (Cache::get($checkedKey) === $bucket) {
+            // A late or corrected five-minute close can arrive on any minute tick.
+            $minute = intdiv($now->getTimestamp(), 60);
+            $checkedMinute = Cache::get($checkedKey);
+            // Redis can return the saved minute as decimal text.
+            if ($checkedMinute === $minute || $checkedMinute === (string) $minute) {
                 return ['status' => 'recently_checked'];
             }
             $base = WallObservation::where('symbol', $symbol)->where('dataset', 'intraday_capture')
@@ -78,13 +81,11 @@ final class WallInteractionService
             }
             $response = app(PolygonClient::class)->wallPriceBars($symbol, $session);
             if ($response['status'] === 'provider_deferred') {
-                // Keep the provider deadline, and do not mark a whole five-minute
-                // bucket checked when no completed response was available.
+                // The provider deadline controls when a deferred request can resume.
                 return array_intersect_key($response, array_flip(['status', 'reason', 'retry_not_before',
                     'request_attempted', 'http_status']));
             }
-            // Scheduler jitter must not turn a five-minute cadence into ten minutes.
-            Cache::put($checkedKey, $bucket, $now->addMinutes(10));
+            Cache::put($checkedKey, $minute, $now->addMinute());
             if ($response['status'] !== 'ready') {
                 if (in_array($response['status'], ['access_not_available', 'rate_limited'], true)) {
                     Cache::put('walls:bars:provider-backoff', true, $now->addMinutes(15));
@@ -103,10 +104,10 @@ final class WallInteractionService
             if (! $bars) {
                 return ['status' => 'waiting_for_completed_bars'];
             }
-            $bundle = ['schema_version' => 'wall-price-bars.v1', 'symbol' => $symbol, 'session' => $session,
+            $bundle = ['schema_version' => self::PRICE_SCHEMA, 'symbol' => $symbol, 'session' => $session,
                 'source' => 'massive_5m_unadjusted', 'collected_at' => $now->toIso8601String(),
                 'provider_request_id' => $response['request_id'] ?? null, 'bars' => $bars];
-            $hash = $this->record($symbol, $session, 'intraday_price_bars', $bundle, $now);
+            [$hash, $bars] = $this->priceEvidence($bundle, $now);
             $events = 0;
             foreach ($scopes as $scope) {
                 if (! in_array($scope, IntradayWallTracker::TIMEFRAMES, true)) {
@@ -136,6 +137,56 @@ final class WallInteractionService
         } finally {
             $lock->release();
         }
+    }
+
+    private function latestPriceBundle(string $symbol, string $session): ?WallObservation
+    {
+        return WallObservation::where('symbol', $symbol)->where('dataset', 'intraday_price_bars')
+            ->where('analysis_session', $session)->where('schema_version', self::PRICE_SCHEMA)
+            ->orderByDesc('id')->first(['content_hash', 'payload_json', 'recorded_at', 'observation_kind']);
+    }
+
+    /** @return array{string, array} Evidence hash and the exact bars used to compute bar IDs. */
+    private function priceEvidence(array $bundle, CarbonImmutable $now): array
+    {
+        // An older match may predate a correction. Only the latest bundle is eligible for reuse.
+        $latest = $this->latestPriceBundle($bundle['symbol'], $bundle['session']);
+        if ($latest && $latest->observation_kind === 'completed_price_bars'
+            && hash('sha256', $latest->payload_json) === $latest->content_hash) {
+            $saved = json_decode($latest->payload_json, true);
+            if (is_array($saved) && $this->samePriceEvidence($saved, $bundle)) {
+                // Preserve the original field order because the detector hashes each serialized bar.
+                return [$latest->content_hash, $saved['bars']];
+            }
+        }
+
+        $hash = $this->record($bundle['symbol'], $bundle['session'], 'intraday_price_bars', $bundle, $now);
+
+        return [$hash, $bundle['bars']];
+    }
+
+    private function samePriceEvidence(array $saved, array $bundle): bool
+    {
+        if (! isset($saved['collected_at']) || ! is_array($saved['bars'] ?? null)
+            || count($saved['bars']) !== count($bundle['bars'])) {
+            return false;
+        }
+        unset($saved['collected_at'], $saved['provider_request_id'], $bundle['collected_at'], $bundle['provider_request_id']);
+        if ($saved === $bundle) {
+            return true;
+        }
+        // Compare all fields strictly, ignoring only JSON object key order.
+        ksort($saved);
+        ksort($bundle);
+        foreach (array_keys($bundle['bars']) as $index) {
+            if (! is_array($saved['bars'][$index] ?? null)) {
+                return false;
+            }
+            ksort($saved['bars'][$index]);
+            ksort($bundle['bars'][$index]);
+        }
+
+        return $saved === $bundle;
     }
 
     /** Append a current lifecycle from retained evidence; no provider call or raw-data rewrite. */

@@ -17,7 +17,7 @@ class AiExportControllerTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_builder_resolves_wall_controller_dependencies_and_keeps_setup_context(): void
+    public function test_builder_keeps_wall_setup_context_without_exporting_private_reviews(): void
     {
         $payload = ['symbol' => 'SPY', 'session' => '2026-09-30', 'timeframe' => '7d',
             'gamma_context' => ['status' => 'ready', 'model_version' => 'intraday-fixed-reference-iv-gamma-profile.v1',
@@ -30,12 +30,32 @@ class AiExportControllerTest extends TestCase
         $result = app(\App\Services\AiExportBuilder::class)->build(['SPY'], ['intraday_walls'], '14d');
         $item = $result['items'][0];
         $this->assertTrue($item['intraday_walls']['ok']);
-        $this->assertSame($payload, $item['intraday_walls']['data']);
+
+        $reason = 'Watch for a completed price sequence at this wall.';
+        $current = ['put' => [
+            'status' => 'watch', 'status_at_observation' => 'watch',
+            'entry_eligible_at_observation' => false, 'live_entry_eligible' => false, 'actionable' => false,
+            'idea_recorded_at' => null, 'reason' => $reason,
+            'next_condition' => [
+                'version' => 'wall-next-condition.v1', 'setup_status' => 'watch', 'code' => 'price_sequence',
+                'text' => $reason, 'completed_closes' => null, 'required_closes' => null,
+                'threshold' => null, 'close_side' => null, 'threshold_inclusive' => false,
+            ],
+        ]];
+        $this->assertSame([
+            'symbol' => 'SPY', 'session' => '2026-09-30', 'timeframe' => '7d',
+            'gamma_context' => $payload['gamma_context'],
+            'wall_interaction' => ['setups' => [
+                'rule_version' => 'conditional-walls.v1', 'as_of' => '2026-09-30T15:00:00Z',
+                'current' => $current, 'readings' => [],
+            ]],
+            'presentation' => 'ideas.v1',
+        ], $item['intraday_walls']['data']);
         $this->assertSame($payload['gamma_context'], $item['summary']['intraday_gamma_context']);
-        $this->assertSame('conditional-walls.v1', $item['summary']['intraday_setups']['rule_version']);
-        $this->assertFalse($item['summary']['intraday_setups']['actionable']);
-        $this->assertSame(2, $item['summary']['intraday_setups']['recorded_reviews']['qualified']);
-        $this->assertSame('frozen-levels-60m-close.v1', $item['summary']['intraday_setups']['outcome_rule_version']);
+        $this->assertSame([
+            'session' => '2026-09-30', 'timeframe' => '7d', 'as_of' => '2026-09-30T15:00:00Z',
+            'rule_version' => 'conditional-walls.v1', 'current' => $current, 'actionable' => false,
+        ], $item['summary']['intraday_setups']);
     }
 
     public function test_builder_preserves_requests_for_controllers_with_a_different_parameter_name(): void

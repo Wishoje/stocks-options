@@ -116,6 +116,23 @@ class PausedSwingReplacementTest extends TestCase
         Bus::assertNothingDispatched();
     }
 
+    public function test_product_universe_scheduler_prepares_configured_symbols_once_and_keeps_qualified_plans_frozen(): void
+    {
+        config(['product_universe.enabled' => true, 'product_universe.symbols' => ['AVGO', ' avgo ', ' spy ']]);
+        $id = $this->paused(['qualified_at' => '2026-10-26']);
+        $this->currentPosition();
+        $source = \Mockery::mock(SwingDataSource::class);
+        $source->shouldReceive('read')->once()->with('AVGO')->andReturn([...$this->input(), 'symbol' => 'AVGO']);
+        $this->app->instance(SwingDataSource::class, $source);
+
+        $this->artisan('swing:refresh --watchlist')->assertSuccessful();
+        $this->assertDatabaseHas('swing_ideas', ['symbol' => 'AVGO', 'source_date' => '2026-10-30']);
+        $this->assertDatabaseHas('swing_ideas', ['id' => $id, 'status' => 'needs_update']);
+        Cache::forget('swing:attempt:2026-10-30:AVGO');
+        $this->artisan('swing:refresh --watchlist')->expectsOutput('No saved-symbol refresh is due.')->assertSuccessful();
+        Http::assertNothingSent();
+    }
+
     public function test_watchlist_scheduler_keeps_the_existing_attempt_cooldown_for_replacement_candidates(): void
     {
         $this->paused();

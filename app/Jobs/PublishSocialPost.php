@@ -5,21 +5,14 @@ namespace App\Jobs;
 use App\Models\SocialPost;
 use App\Support\Social\SocialWorkflow;
 use DomainException;
-use Illuminate\Contracts\Queue\ShouldQueue;
-use Illuminate\Foundation\Queue\Queueable;
 
-class PublishSocialPost implements ShouldQueue
+class PublishSocialPost extends SocialJob
 {
-    use Queueable;
-
-    public int $tries = 1;
-
     public int $timeout = 150;
 
     public function __construct(public int $postId)
     {
-        $this->onQueue(config('social.queue', 'default'));
-        $this->onConnection(config('social.connection'));
+        parent::__construct();
     }
 
     public function handle(SocialWorkflow $workflow): void

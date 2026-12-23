@@ -84,6 +84,22 @@ class OptionChainIvUnitsTest extends TestCase
         $this->assertNull($row->gamma);
     }
 
+    public function test_expired_contracts_keep_iv_without_computing_fallback_greeks(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-31 00:01', 'America/New_York'));
+        $this->job(1.5, 'massive', false)->handle();
+
+        $rows = DB::table('option_chain_data')->where('data_date', '2026-09-30')->get();
+        $this->assertCount(2, $rows);
+        foreach ($rows as $row) {
+            $this->assertSame(1.5, (float) $row->iv);
+            $this->assertNull($row->gamma);
+            $this->assertNull($row->delta);
+            $this->assertNull($row->vega);
+        }
+        Http::assertNothingSent();
+    }
+
     private function job(mixed $iv, string $provider, bool $greeks = true): FetchOptionChainDataJob
     {
         return new class($iv, $provider, $greeks) extends FetchOptionChainDataJob

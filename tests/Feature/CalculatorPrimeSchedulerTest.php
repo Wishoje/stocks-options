@@ -88,6 +88,20 @@ class CalculatorPrimeSchedulerTest extends TestCase
         $this->assertSame([], $this->dispatchedSymbols());
     }
 
+    public function test_product_universe_dispatches_only_due_configured_and_saved_symbols_once(): void
+    {
+        config(['product_universe.enabled' => true, 'product_universe.symbols' => ['AVGO', ' avgo ', 'NFLX', 'TQQQ']]);
+        $this->watchlist(['AAPL', 'avgo']);
+        $this->complete('NFLX', $this->now->subMinute());
+        $this->complete('AVGO', $this->now->subMinutes(11));
+
+        $result = $this->scheduler()->dispatchDue($this->now);
+        $this->assertSame(4, $result['configured_count']);
+        $this->assertSame(['AAPL', 'TQQQ', 'AVGO'], $result['dispatched']);
+        $this->assertSame([], $this->scheduler()->dispatchDue($this->now->addMinutes(5))['dispatched']);
+        $this->assertSame(['AAPL', 'TQQQ', 'AVGO'], $this->dispatchedSymbols());
+    }
+
     public function test_partly_stale_watchlist_dispatches_the_exact_due_set_in_fair_order(): void
     {
         $this->watchlist(['AAPL', 'MSFT', 'NVDA']);

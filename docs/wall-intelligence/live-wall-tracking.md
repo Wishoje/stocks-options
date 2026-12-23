@@ -8,9 +8,9 @@ The short expiry basket includes daily options where available and weekly option
 
 `walls:capture-intraday` checks the known options universe every five minutes. Symbol discovery does not depend on a fresh quote or a user visiting a page. Each capture independently requires a recent regular-feed quote from the current market session. Calculator prices cannot replace that quote.
 
-Scheduled wall and price-evidence commands run in the background with overlap protection. Wall capture retains its 90-second round-robin budget. Price evidence has a 120-second round-robin budget, provider backoff and one request per symbol per five minutes. Its budget accommodates brief waits for the full tracked universe within the five-minute cycle. Live evidence processing uses the 1W scope only. A symbol exception does not prevent the remaining symbols from being checked. These commands do not add calculator jobs or consume the intraday options worker queue.
+Scheduled wall and price-evidence commands run in the background with overlap protection. Wall capture has a 90-second round-robin budget. The price collector runs every minute with a 120-second round-robin budget and provider backoff. It checks for late or corrected five-minute closes and skips repeat checks within the same clock minute for each symbol and session. Live evidence processing uses the 1W scope only. A symbol exception does not prevent the remaining symbols from being checked. These commands do not add calculator jobs or consume the intraday options worker queue.
 
-Price evidence starts one minute after the five-minute quote and wall cycle. The latest result is retained under `walls:bars:status:{symbol}:{session}` for operational checks. A throttled or overlapping call does not overwrite that result.
+The collector accepts only completed bars after the market-data delay and a 30-second buffer. The latest result is retained under `walls:bars:status:{symbol}:{session}` for operational checks. A repeated check in the same minute or an overlapping call leaves that result in place.
 
 Collection is deduplicated by five-minute clock bucket, rather than a rolling five-minute TTL. Small variations in command timing therefore do not skip an entire scheduled update.
 

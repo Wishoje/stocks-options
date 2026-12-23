@@ -66,6 +66,24 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         Bus::assertDispatched(FetchCalculatorChainJob::class, fn ($job): bool => $job->workRunId !== null && $job->schedulerGeneration === null);
     }
 
+    public function test_product_universe_replaces_fallback_and_coalesces_pending_calculator_runs_without_watchlists(): void
+    {
+        config(['product_universe.enabled' => true, 'product_universe.symbols' => ['AVGO', ' avgo ', 'NFLX', 'SPY']]);
+        $this->publishCatalog('SPY', now('UTC')->toImmutable()->subMinute());
+        $scheduler = app(CalculatorPrimeScheduler::class);
+        $first = $scheduler->dispatchDue();
+        $this->assertSame(3, $first['configured_count']);
+        $this->assertSame(['AVGO', 'NFLX'], $first['dispatched']);
+
+        $this->travel(5)->minutes();
+        $next = $scheduler->dispatchDue();
+        $this->assertSame(['AVGO', 'NFLX'], $next['coalesced']);
+        $this->assertSame([], $next['dispatched']);
+        $this->assertSame(['AVGO', 'NFLX'], WorkRun::orderBy('symbol')->pluck('symbol')->all());
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 2);
+        Http::assertNothingSent();
+    }
+
     public function test_pressure_preserves_undispatched_intent_then_recovers_when_clear(): void
     {
         $this->pressure(true);

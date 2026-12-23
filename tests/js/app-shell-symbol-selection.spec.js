@@ -23,6 +23,25 @@ function statusResponse(data, status) {
   return { data, status, headers: {} }
 }
 
+function statusCalls() {
+  return axios.get.mock.calls.filter(([url]) => url === '/api/symbol/status')
+}
+
+function expectSelectionWarmups(symbol, url, payload) {
+  const [, status] = statusCalls().at(-1)
+  expect(status.params).toEqual({ symbol, timeframe: '14d' })
+  expect(status.timeout).toBe(20000)
+  expect(status.signal).toBeInstanceOf(AbortSignal)
+  expect(status.signal.aborted).toBe(false)
+  expect(axios.post).toHaveBeenCalledTimes(2)
+  const options = { signal: status.signal, timeout: 20000 }
+  expect(axios.post).toHaveBeenCalledWith('/api/prime-calculator', { symbol }, options)
+  expect(axios.post).toHaveBeenCalledWith(url, payload, options)
+  for (const [, , config] of axios.post.mock.calls) {
+    expect(config.signal).toBe(status.signal)
+  }
+}
+
 function deferred() {
   let resolve
   let reject
@@ -63,12 +82,7 @@ describe('AppShell symbol selection', () => {
   it('checks readiness first and starts intraday plus calculator for a ready symbol', async () => {
     const { dispatch, wrapper } = await mountShell(statusResponse({ status: 'ready' }, 200))
 
-    expect(axios.get).toHaveBeenCalledWith('/api/symbol/status', expect.objectContaining({
-      params: { symbol: 'AAPL', timeframe: '14d' },
-    }))
-    expect(axios.post).toHaveBeenCalledWith('/api/prime-calculator', { symbol: 'AAPL' })
-    expect(axios.post).toHaveBeenCalledWith('/api/intraday/pull', { symbols: ['AAPL'] })
-    expect(axios.post).not.toHaveBeenCalledWith('/api/prime', expect.anything())
+    expectSelectionWarmups('AAPL', '/api/intraday/pull', { symbols: ['AAPL'] })
 
     const statusOrder = axios.get.mock.invocationCallOrder[1]
     const firstWarmupOrder = Math.min(...axios.post.mock.invocationCallOrder)
@@ -91,9 +105,7 @@ describe('AppShell symbol selection', () => {
       prime,
     )
 
-    expect(axios.post).toHaveBeenCalledWith('/api/prime-calculator', { symbol: 'AAPL' })
-    expect(axios.post).toHaveBeenCalledWith('/api/prime', { symbol: 'AAPL', timeframe: '14d' })
-    expect(axios.post).not.toHaveBeenCalledWith('/api/intraday/pull', expect.anything())
+    expectSelectionWarmups('AAPL', '/api/prime', { symbol: 'AAPL', timeframe: '14d' })
 
     const event = dispatch.mock.calls.find(([item]) => item.type === 'select-symbol')?.[0]
     expect(event?.detail).toMatchObject({
@@ -134,10 +146,6 @@ describe('AppShell selection request ownership', () => {
   function selections() {
     return dispatch.mock.calls.filter(([event]) => event.type === 'select-symbol')
       .map(([event]) => event.detail.symbol)
-  }
-
-  function statusCalls() {
-    return axios.get.mock.calls.filter(([url]) => url === '/api/symbol/status')
   }
 
   it('coalesces duplicate pending selections but checks readiness again after completion', async () => {
@@ -192,9 +200,7 @@ describe('AppShell selection request ownership', () => {
     else stale.reject(new Error('request canceled'))
     await first
 
-    expect(axios.post).toHaveBeenCalledTimes(2)
-    expect(axios.post).toHaveBeenCalledWith('/api/prime-calculator', { symbol: 'QQQ' })
-    expect(axios.post).toHaveBeenCalledWith('/api/intraday/pull', { symbols: ['QQQ'] })
+    expectSelectionWarmups('QQQ', '/api/intraday/pull', { symbols: ['QQQ'] })
     expect(selections()).toEqual(['QQQ'])
   })
 
@@ -244,6 +250,9 @@ describe('AppShell selection request ownership', () => {
 
     wrapper.unmount()
     wrapper = null
+    for (const [, , config] of axios.post.mock.calls) {
+      expect(config.signal.aborted).toBe(true)
+    }
     warmup.resolve({ data: {} })
     await pending
     expect(selections()).toEqual([])
@@ -253,9 +262,7 @@ describe('AppShell selection request ownership', () => {
     await prepare(() => Promise.reject(new Error('status unavailable')))
     await wrapper.vm.handleSelectSymbol('AAPL')
 
-    expect(axios.post).toHaveBeenCalledTimes(2)
-    expect(axios.post).toHaveBeenCalledWith('/api/prime-calculator', { symbol: 'AAPL' })
-    expect(axios.post).toHaveBeenCalledWith('/api/prime', { symbol: 'AAPL', timeframe: '14d' })
+    expectSelectionWarmups('AAPL', '/api/prime', { symbol: 'AAPL', timeframe: '14d' })
     expect(selections()).toEqual(['AAPL'])
   })
 })
