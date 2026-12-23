@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Exceptions\ProviderDeferred;
 use App\Support\CalculatorExecutionFreshness;
+use App\Support\CalculatorOptionPrice;
 use App\Support\CalculatorPublicationRepository;
 use App\Support\CalculatorRefreshState;
 use App\Support\CalculatorUnderlyingResolver;
@@ -772,65 +773,24 @@ class FetchCalculatorChainJob extends QueueJob implements ShouldQueue
                 ? (float) $rawIv
                 : null;
 
-            // --- bids/asks from quote (multiple possible keys) ---
-            $rawBid = $quote['bid']
-                ?? $quote['bid_price']
-                ?? $quote['b']
-                ?? null;
+            $bid = CalculatorOptionPrice::firstPositive($quote['bid'] ?? null, $quote['bid_price'] ?? null, $quote['b'] ?? null);
+            $ask = CalculatorOptionPrice::firstPositive($quote['ask'] ?? null, $quote['ask_price'] ?? null, $quote['a'] ?? null);
+            $mid = CalculatorOptionPrice::firstPositive(
+                $quote['midpoint'] ?? null, $quote['mid'] ?? null, $quote['mark'] ?? null,
+                $bid !== null && $ask !== null ? ($bid + $ask) / 2 : ($bid ?? $ask),
+                $lastTrade['price'] ?? null, $lastTrade['p'] ?? null, $fmv, $day['close'] ?? null
+            );
 
-            $rawAsk = $quote['ask']
-                ?? $quote['ask_price']
-                ?? $quote['a']
-                ?? null;
-
-            $rawMid = $quote['midpoint']
-                ?? $quote['mid']
-                ?? $quote['mark']
-                ?? null;
-
-            $bid = is_numeric($rawBid) ? (float) $rawBid : 0.0;
-            $ask = is_numeric($rawAsk) ? (float) $rawAsk : 0.0;
-
-            // primary mid
-            if (is_numeric($rawMid)) {
-                $mid = (float) $rawMid;
-            } elseif ($bid > 0 && $ask > 0) {
-                $mid = ($bid + $ask) / 2;
-            } else {
-                $mid = $bid ?: $ask ?: 0.0;
-            }
-
-            // Fallback 1: last trade
-            if ($mid == 0.0 && $lastTrade) {
-                $lastPrice = $lastTrade['price']
-                    ?? $lastTrade['p']
-                    ?? null;
-
-                if (is_numeric($lastPrice)) {
-                    $mid = (float) $lastPrice;
-                }
-            }
-
-            // Fallback 2: Fair Market Value
-            if ($mid == 0.0 && is_numeric($fmv)) {
-                $mid = (float) $fmv;
-            }
-
-            // Fallback 3: daily close
-            if ($mid == 0.0 && isset($day['close']) && is_numeric($day['close'])) {
-                $mid = (float) $day['close'];
-            }
-
-            // still useless → skip
+            // Keep unpriced contracts available for manual entry on a mixed or newly discovered chain.
             $inserts[] = [
                 'symbol' => $symbol,
                 'ticker' => $c['ticker'] ?? '',
                 'type' => $contractType,
                 'strike' => $details['strike_price'],
                 'expiry' => $expiry,
-                'bid' => round($bid, 2),
-                'ask' => round($ask, 2),
-                'mid' => round($mid, 2),
+                'bid' => $bid,
+                'ask' => $ask,
+                'mid' => $mid,
                 'implied_volatility' => $impliedVolatility,
                 'underlying_price' => $underlying !== null ? round((float) $underlying, 2) : null,
                 'fetched_at' => $now,
@@ -923,18 +883,20 @@ class FetchCalculatorChainJob extends QueueJob implements ShouldQueue
         }
 
         $expected = collect($manifest['expirations'])->keyBy('expiration');
-        $candidateExpirations = collect($rows)->pluck('expiry')->unique()->sort()->values();
-        if ($candidateExpirations->diff($expected->keys())->isNotEmpty()) {
-            return false;
+        $legacyContractKeys = $pricedExpirations = [];
+        foreach ($rows as $row) {
+            // The legacy key omits ticker and cannot represent adjusted contracts at the same strike.
+            $key = implode('|', [$row['type'], number_format((float) $row['strike'], 6, '.', ''), $row['expiry']]);
+            if (isset($legacyContractKeys[$key]) || ! $expected->has($row['expiry'])) {
+                return false;
+            }
+            $legacyContractKeys[$key] = true;
+            if (round((float) max($row['bid'], $row['ask'], $row['mid']), 2) > 0) {
+                $pricedExpirations[$row['expiry']] = true;
+            }
         }
-        $legacyContractKeys = collect($rows)->map(static fn (array $row): string => implode('|', [
-            strtolower((string) ($row['type'] ?? '')),
-            number_format((float) ($row['strike'] ?? 0), 6, '.', ''),
-            substr((string) ($row['expiry'] ?? ''), 0, 10),
-        ]));
-        if ($legacyContractKeys->duplicates()->isNotEmpty()) {
-            // The legacy unique key omits ticker/contract identity. Keep its LKG cohort
-            // instead of silently collapsing adjusted contracts at the same strike.
+        if (count($pricedExpirations) !== $expected->count()) {
+            // A partial or entirely unpriced two-decimal projection would hide the old legacy cohort.
             return false;
         }
 
@@ -977,6 +939,12 @@ class FetchCalculatorChainJob extends QueueJob implements ShouldQueue
             }
 
             foreach (array_chunk($rows, 750) as $chunk) {
+                // Only the compatibility table requires non-null, two-decimal price columns.
+                foreach ($chunk as $index => $row) {
+                    foreach (['bid', 'ask', 'mid'] as $field) {
+                        $chunk[$index][$field] = round((float) $row[$field], 2);
+                    }
+                }
                 DB::table('option_snapshots')->upsert(
                     $chunk,
                     ['symbol', 'type', 'strike', 'expiry', 'fetched_at'],
@@ -1110,6 +1078,7 @@ class FetchCalculatorChainJob extends QueueJob implements ShouldQueue
             }
         }
 
+        $catalogHasPrices = $targetExpiry === null && collect($inserts)->contains('mid', '>', 0);
         $readinessByExpiration = collect($manifest['expirations'])->keyBy('expiration');
         foreach ($expectedExpirations as $expiration) {
             $readiness = $readinessByExpiration->get($expiration);
@@ -1156,7 +1125,8 @@ class FetchCalculatorChainJob extends QueueJob implements ShouldQueue
                 $expirationSourceAsOf,
                 $snapshotAt,
                 $publicationRows,
-                $snapshotAt
+                $snapshotAt,
+                catalogHasPrices: $catalogHasPrices
             );
         }
 

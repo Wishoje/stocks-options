@@ -30,22 +30,24 @@ export const contractPremiumQuote = (contract) => {
         ['mark', contract.mark],
         ['mid_price', contract.mid_price],
         ['mid_price', contract.midPrice],
-        ['price', contract.price],
-        ['last', contract.last],
-        ['fmv', contract.fmv],
     ]) {
-        const value = finiteNumber(candidate)
+        const value = strictFiniteNumber(candidate)
         if (value !== null && value > 0) return { value, source }
     }
 
-    const bid = finiteNumber(contract.bid ?? contract.bid_price ?? contract.b)
-    const ask = finiteNumber(contract.ask ?? contract.ask_price ?? contract.a)
+    const bid = strictFiniteNumber(contract.bid ?? contract.bid_price ?? contract.b)
+    const ask = strictFiniteNumber(contract.ask ?? contract.ask_price ?? contract.a)
 
     if (bid !== null && bid > 0 && ask !== null && ask > 0) {
         return { value: (bid + ask) / 2, source: 'bid_ask_midpoint' }
     }
     if (bid !== null && bid > 0) return { value: bid, source: 'bid' }
     if (ask !== null && ask > 0) return { value: ask, source: 'ask' }
+
+    for (const source of ['price', 'last', 'fmv']) {
+        const value = strictFiniteNumber(contract[source])
+        if (value !== null && value > 0) return { value, source }
+    }
 
     return null
 }

@@ -96,6 +96,14 @@ const selectedDecayIndex = ref(null)
 const exactContractsOpen = ref(false)
 const responseMetadata = ref({})
 const rawExpirations = ref([])
+const retainedPrices = ref(false)
+const hasPrices = computed(() => chainData.value.some((contract) => contract.premium !== null))
+const optionPriceStatus = computed(() => {
+  if (!chainData.value.length) return null
+  if (!hasPrices.value) return 'unavailable'
+  if (retainedPrices.value || responseMetadata.value.health?.option_price_status === 'stale') return 'stale'
+  return 'available'
+})
 
 // ---------- helpers ----------
 const safeNumber = (val) => {
@@ -120,6 +128,10 @@ const needsFollowUpPrime = (payload) => {
 
   if (!exp.length || !chain.length) return true
   if (status === 'no_snapshot' || status === 'no_expiry_snapshot') return true
+  if (payload.health?.price_refresh_due) return true
+  if (payload.health?.option_price_status === 'unavailable') return payload.health.price_refresh_due !== false
+  // Older responses have no price health metadata. A mixed chain is usable.
+  if (!payload.health?.option_price_status && !chain.some((row) => contractPremium(row) !== null)) return true
   if (status === 'partial') return true
 
   return false
@@ -167,7 +179,7 @@ const requestConfig = (context, config = {}) => ({
 })
 
 const rememberCurrentChain = () => {
-  if (!chainData.value.length || !selectedExpiry.value) return
+  if (!hasPrices.value || !selectedExpiry.value) return
 
   lastKnownGood.set(requestKey(), {
     chain: chainData.value,
@@ -181,6 +193,7 @@ const rememberCurrentChain = () => {
 
 const restoreKnownChain = () => {
   const known = lastKnownGood.get(requestKey())
+  retainedPrices.value = Boolean(known)
   if (!known) {
     chainData.value = []
     selectedOption.value = null
@@ -344,6 +357,17 @@ const formatPrice = (val) => {
   const n = typeof val === 'string' ? Number.parseFloat(val) : Number(val)
   if (!Number.isFinite(n)) return '\u2014'
   return n.toFixed(2)
+}
+
+const formatOptionPrice = (value) => {
+  const price = positiveNumber(value)
+  if (price === null) return 'Unavailable'
+  return `$${price < 0.01 ? price : formatPrice(price)}`
+}
+
+const optionLabel = (contract) => {
+  const price = contract.premium === null ? 'unavailable' : formatOptionPrice(contract.premium)
+  return `Select ${contract.type} at strike $${formatPrice(contract.strike)}, price ${price}`
 }
 
 const formatMoney = (val) => {
@@ -702,6 +726,10 @@ const expirationStatus = (expiration) => {
 }
 
 const expirationStatusLabel = (expiration) => {
+  if (expiration.value === selectedExpiry.value) {
+    if (optionPriceStatus.value === 'unavailable') return 'Prices unavailable'
+    if (optionPriceStatus.value === 'stale') return 'Stale prices'
+  }
   const status = expirationStatus(expiration)
   if (status === 'ready') return 'Ready'
   if (status === 'failed') return 'Unavailable'
@@ -712,14 +740,25 @@ const expirationStatusLabel = (expiration) => {
 const publishableChainResponse = (data) => {
   const status = String(data?.status ?? 'ok').toLowerCase()
   const responseChain = Array.isArray(data?.chain) ? data.chain : []
-  const canonicalReady = data?.selected_chain_state === 'ready'
+  const ready = data?.selected_chain_state === 'ready'
     && data?.publication?.state === 'ready'
-    && data?.publication?.source === 'canonical'
+    && (data?.publication?.source === 'canonical'
+      || (data?.publication?.source === 'legacy'
+        && ['stale', 'unavailable'].includes(data?.health?.option_price_status)))
 
   return responseChain.length > 0 && (
-    canonicalReady
+    ready
     || !['partial', 'preparing', 'pending', 'no_snapshot', 'no_expiry_snapshot', 'failed'].includes(status)
   )
+}
+
+const olderPublication = (next, known) => {
+  if (!next || !known) return false
+  if (next.generation != null && known.generation != null && Number(next.generation) < Number(known.generation)) {
+    // An explicit pointer rollback identifies the displaced publication.
+    return !known.id || next.previous_publication_id !== known.id
+  }
+  return Date.parse(next.source_asof) < Date.parse(known.source_asof)
 }
 
 const publishChain = (data) => {
@@ -777,21 +816,33 @@ const publishChain = (data) => {
     return false
   }
 
-  if (!publishable) return false
+  if (!publishable) {
+    retainedPrices.value = hasPrices.value
+    return false
+  }
 
-  responseMetadata.value = Object.fromEntries(Object.entries(data ?? {}).filter(([key]) => (
-    !['chain', 'expirations'].includes(key)
-  )))
-  rawExpirations.value = responseExpirations
+  const incoming = attachServerDte(responseChain, responseExpirations)
+    .map(normalizeContract)
+    .filter(Boolean)
+  const known = lastKnownGood.get(requestKey())
+  if (known && (!incoming.some((contract) => contract.premium !== null)
+    || (status === 'partial' && data.publication?.source === 'legacy')
+    || olderPublication(data.publication, known.responseMetadata.publication))) {
+    restoreKnownChain()
+  } else {
+    retainedPrices.value = false
+    responseMetadata.value = Object.fromEntries(Object.entries(data ?? {}).filter(([key]) => (
+      !['chain', 'expirations'].includes(key)
+    )))
+    rawExpirations.value = responseExpirations
+    chainData.value = incoming
+    snapshotAt.value = data.snapshot_at || null
+  }
 
   const nextUnderlying = normalizeUnderlying(data.underlying)
   underlyingQuote.value = nextUnderlying
   stockPrice.value = nextUnderlying.price
-  chainData.value = attachServerDte(responseChain, responseExpirations)
-    .map(normalizeContract)
-    .filter(Boolean)
   loading.value = false
-  snapshotAt.value = data.snapshot_at || null
   error.value = ''
 
   const previousIdentity = contractIdentity(selectedOption.value)
@@ -1190,6 +1241,7 @@ const pollWorkRun = async (context) => {
   refreshState.value = 'running'
   refreshingLive.value = true
   const observedExpiry = selectedExpiry.value
+  const initialPublicationId = responseMetadata.value.publication?.id
   let previousReady = readyExpiryToken(refreshProgress.value, observedExpiry)
 
   for (let request = 0; request < CALCULATOR_STATUS_MAX_REQUESTS; request += 1) {
@@ -1250,14 +1302,20 @@ const pollWorkRun = async (context) => {
             followRun: false,
           })
         if (!currentRequest(context)) return
+        if (response.data?.calculator?.status === 'superseded') retainedPrices.value = hasPrices.value
         if (terminalData?.status === 'no_options' && terminalData?.catalog_state === 'complete') {
           refreshState.value = 'no_options'
           refreshMessage.value = `No options are available for ${context.symbol}.`
+        } else if (optionPriceStatus.value !== 'available' || !publishableChainResponse(terminalData)
+          || (initialPublicationId && initialPublicationId === terminalData.publication?.id)) {
+          refreshState.value = 'idle'
+          refreshMessage.value = ''
         } else {
           refreshState.value = 'completed'
           refreshMessage.value = 'Calculator data is ready.'
         }
       } else {
+        retainedPrices.value = hasPrices.value
         refreshState.value = 'failed'
         refreshMessage.value = response.data?.calculator?.failure_reason
           ?? response.data?.error?.message
@@ -1455,6 +1513,12 @@ onBeforeUnmount(() => {
             <div v-else-if="!manualUnderlying && underlyingQuote.status === 'stale'" class="calculator-state calculator-state--warning" role="status">
               <strong>Accepted stale quote</strong><span>Using an earlier quote<template v-if="underlyingQuote.asof"> (as of {{ underlyingQuote.asof }})</template>.</span>
             </div>
+            <div v-if="optionPriceStatus === 'unavailable'" class="calculator-state calculator-state--warning" data-testid="calculator-option-prices" role="status">
+              <strong>Option prices unavailable</strong><span>Select a contract and enter a premium manually to calculate the payoff.</span>
+            </div>
+            <div v-else-if="optionPriceStatus === 'stale'" class="calculator-state calculator-state--warning" data-testid="calculator-option-prices" role="status">
+              <strong>Stale option prices</strong><span>Showing the previous option chain<template v-if="snapshotAt"> from {{ formatSourceTime(snapshotAt) }}</template>. You can enter a premium manually.</span>
+            </div>
             <section class="calculator-panel calculator-expiries" aria-labelledby="calculator-expiry-heading">
               <div class="calculator-panel__header">
                 <div><span class="calculator-step">1</span><div><h2 id="calculator-expiry-heading">Choose an expiration</h2><p>Each date keeps its own readiness state.</p></div></div>
@@ -1473,7 +1537,7 @@ onBeforeUnmount(() => {
             <div class="calculator-builder">
               <section class="calculator-panel calculator-chain" aria-labelledby="calculator-chain-heading">
                 <div class="calculator-panel__header">
-                  <div><span class="calculator-step">2</span><div><h2 id="calculator-chain-heading">Live Chain</h2><p>Select the exact call or put contract used by every result.</p></div></div>
+                  <div><span class="calculator-step">2</span><div><h2 id="calculator-chain-heading">{{ optionPriceStatus === 'available' ? 'Live Chain' : 'Option chain' }}</h2><p>Select the exact call or put contract used by every result.</p></div></div>
                   <fieldset class="calculator-segmented">
                     <legend>Strike range</legend>
                     <button type="button" :aria-pressed="strikeBandMode === 'near'" @click="strikeBandMode = 'near'">Near (±15%)</button>
@@ -1489,11 +1553,11 @@ onBeforeUnmount(() => {
                     <tbody>
                       <tr v-for="row in groupedStrikes" :key="row.key" :data-contract-family="row.family" :data-selected="selectedOption && [row.call, row.put].some((contract) => contractIdentity(contract) === contractIdentity(selectedOption))">
                         <td><span class="calculator-number">&#36;{{ formatPrice(row.strike) }}</span><small v-if="row.show_family">{{ row.family_label }} contract</small></td>
-                        <td :data-contract-symbol="row.call?.contract_symbol ?? null" :title="row.call?.contract_symbol ?? ''" :tabindex="row.call ? 0 : -1" :role="row.call ? 'button' : null" :aria-pressed="row.call ? contractIdentity(row.call) === contractIdentity(selectedOption) : null" :aria-label="row.call ? 'Select call at strike $' + formatPrice(row.strike) + ', price $' + formatPrice(safePremium(row.call)) : 'Call unavailable'" :data-active="contractIdentity(row.call) === contractIdentity(selectedOption)" :class="{ 'font-bold': contractIdentity(row.call) === contractIdentity(selectedOption) }" @click="selectOption(row.call)" @keydown.enter.prevent="selectOption(row.call)" @keydown.space.prevent="selectOption(row.call)">
-                          <span v-if="row.call" class="calculator-quote calculator-quote--call">&#36;{{ formatPrice(safePremium(row.call)) }}</span><span v-else aria-label="Unavailable">—</span>
+                        <td :data-contract-symbol="row.call?.contract_symbol ?? null" :title="row.call?.contract_symbol ?? ''" :tabindex="row.call ? 0 : -1" :role="row.call ? 'button' : null" :aria-pressed="row.call ? contractIdentity(row.call) === contractIdentity(selectedOption) : null" :aria-label="row.call ? optionLabel(row.call) : 'Call unavailable'" :data-active="contractIdentity(row.call) === contractIdentity(selectedOption)" :class="{ 'font-bold': contractIdentity(row.call) === contractIdentity(selectedOption) }" @click="selectOption(row.call)" @keydown.enter.prevent="selectOption(row.call)" @keydown.space.prevent="selectOption(row.call)">
+                          <span v-if="row.call" class="calculator-quote calculator-quote--call">{{ formatOptionPrice(row.call.premium) }}</span><span v-else aria-label="Unavailable">—</span>
                         </td>
-                        <td :data-contract-symbol="row.put?.contract_symbol ?? null" :title="row.put?.contract_symbol ?? ''" :tabindex="row.put ? 0 : -1" :role="row.put ? 'button' : null" :aria-pressed="row.put ? contractIdentity(row.put) === contractIdentity(selectedOption) : null" :aria-label="row.put ? 'Select put at strike $' + formatPrice(row.strike) + ', price $' + formatPrice(safePremium(row.put)) : 'Put unavailable'" :data-active="contractIdentity(row.put) === contractIdentity(selectedOption)" :class="{ 'font-bold': contractIdentity(row.put) === contractIdentity(selectedOption) }" @click="selectOption(row.put)" @keydown.enter.prevent="selectOption(row.put)" @keydown.space.prevent="selectOption(row.put)">
-                          <span v-if="row.put" class="calculator-quote calculator-quote--put">&#36;{{ formatPrice(safePremium(row.put)) }}</span><span v-else aria-label="Unavailable">—</span>
+                        <td :data-contract-symbol="row.put?.contract_symbol ?? null" :title="row.put?.contract_symbol ?? ''" :tabindex="row.put ? 0 : -1" :role="row.put ? 'button' : null" :aria-pressed="row.put ? contractIdentity(row.put) === contractIdentity(selectedOption) : null" :aria-label="row.put ? optionLabel(row.put) : 'Put unavailable'" :data-active="contractIdentity(row.put) === contractIdentity(selectedOption)" :class="{ 'font-bold': contractIdentity(row.put) === contractIdentity(selectedOption) }" @click="selectOption(row.put)" @keydown.enter.prevent="selectOption(row.put)" @keydown.space.prevent="selectOption(row.put)">
+                          <span v-if="row.put" class="calculator-quote calculator-quote--put">{{ formatOptionPrice(row.put.premium) }}</span><span v-else aria-label="Unavailable">—</span>
                         </td>
                       </tr>
                       <tr v-if="!groupedStrikes.length"><td colspan="3" class="calculator-empty-cell">No chain rows yet. Click "Refresh Live Data" and wait a few seconds.</td></tr>
@@ -1519,9 +1583,9 @@ onBeforeUnmount(() => {
                   <div v-if="selectedOption" class="calculator-contract-card">
                     <span>Selected</span><strong>{{ selectedOption.expiry }} {{ selectedOption.strike }} {{ selectedOption.type.toUpperCase() }}</strong>
                     <dl>
-                      <div><dt>Bid</dt><dd>{{ selectedOption.bid == null ? '—' : '$' + formatPrice(selectedOption.bid) }}</dd></div>
-                      <div><dt class="sr-only">Pricing input</dt><dd>{{ premiumSourceLabel }}: {{ selectedOption.premium == null ? '—' : '$' + formatPrice(selectedOption.premium) }}</dd></div>
-                      <div><dt>Ask</dt><dd>{{ selectedOption.ask == null ? '—' : '$' + formatPrice(selectedOption.ask) }}</dd></div>
+                      <div><dt>Bid</dt><dd>{{ formatOptionPrice(selectedOption.bid) }}</dd></div>
+                      <div><dt class="sr-only">Pricing input</dt><dd>{{ premiumSourceLabel }}: {{ formatOptionPrice(selectedOption.premium) }}</dd></div>
+                      <div><dt>Ask</dt><dd>{{ formatOptionPrice(selectedOption.ask) }}</dd></div>
                       <div><dt>IV</dt><dd>{{ selectedOption.iv == null ? '—' : (selectedOption.iv * 100).toFixed(1) + '%' }}</dd></div>
                       <div><dt>DTE</dt><dd>{{ selectedOption.dte ?? '—' }}</dd></div>
                     </dl>

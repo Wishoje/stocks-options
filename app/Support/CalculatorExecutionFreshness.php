@@ -9,10 +9,15 @@ use Illuminate\Support\Facades\DB;
 /** Cheap execution-time proof from published heads, without loading contract rows. */
 final class CalculatorExecutionFreshness
 {
+    public static function cutoff(?CarbonInterface $at = null): CarbonImmutable
+    {
+        return ($at ? CarbonImmutable::instance($at)->utc() : CarbonImmutable::now('UTC'))
+            ->subMinutes(max(1, (int) config('calculator.scheduler.fresh_minutes', 10)));
+    }
+
     public function isFresh(string $symbol, ?string $expiry = null, ?CarbonInterface $at = null): bool
     {
-        $cutoff = ($at ? CarbonImmutable::instance($at) : CarbonImmutable::now('UTC'))
-            ->subMinutes(max(1, (int) config('calculator.scheduler.fresh_minutes', 10)));
+        $cutoff = self::cutoff($at)->format('Y-m-d H:i:s.u');
         if ($expiry === null) {
             return DB::table('calculator_catalog_heads as head')
                 ->join('calculator_publication_runs as publication', 'publication.id', '=', 'head.current_run_id')

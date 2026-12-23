@@ -28,7 +28,7 @@ final class CalculatorPrimeScheduler
      */
     public function dispatchDue(?CarbonInterface $at = null, ?string $generation = null): array
     {
-        $at = $at ? CarbonImmutable::parse($at->toIso8601String()) : now('America/New_York')->toImmutable();
+        $at = $at ? CarbonImmutable::instance($at)->setTimezone('America/New_York') : now('America/New_York')->toImmutable();
 
         if ($at->isWeekend() || ! Market::isRthOpen($at->toMutable())) {
             return $this->result('market_closed');
@@ -123,7 +123,8 @@ final class CalculatorPrimeScheduler
             ->whereIn('symbol', $symbols)->select('symbol')->selectRaw('MAX(requested_at) as last_requested')
             ->groupBy('symbol')->pluck('last_requested', 'symbol')->all();
         usort($symbols, static fn (string $a, string $b): int => [$lastRequested[$a] ?? '', $a] <=> [$lastRequested[$b] ?? '', $b]);
-        $cutoff = CarbonImmutable::instance($at)->subMinutes(max(1, (int) config('calculator.scheduler.fresh_minutes', 10)));
+        // The session gate uses exchange time. Publication DATETIME(6) values are stored in UTC.
+        $cutoff = CalculatorExecutionFreshness::cutoff($at)->format('Y-m-d H:i:s.u');
         $fresh = DB::table('calculator_catalog_heads as head')
             ->join('calculator_publication_runs as publication', 'publication.id', '=', 'head.current_run_id')
             ->whereIn('head.symbol', $symbols)->where('publication.status', 'complete')
