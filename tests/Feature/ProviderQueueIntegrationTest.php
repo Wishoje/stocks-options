@@ -184,6 +184,7 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
 
     public function test_scheduled_recovery_from_a_zero_head_respects_cooldown_and_delayed_source_order(): void
     {
+        $this->withoutMiddleware();
         $now = CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC');
         $this->travelTo($now);
         config([
@@ -218,9 +219,16 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
 
             return WorkRun::findOrFail($job->workRunId);
         };
-        // Another zero response must not push the old source fence past the next delayed quote.
-        $this->assertSame('failed', $tick()->status);
-        $this->assertSame($zeroHead, $repository->expiryHead('ADBE', $expiry));
+        // An old non-null source time on a zero observation is not a price.
+        $this->assertSame('completed', $tick()->status);
+        $this->assertNotSame($zeroHead, $repository->expiryHead('ADBE', $expiry));
+        $this->travel(5)->minutes();
+        $this->assertSame(0, $scheduler->dispatchDue()['eligible_count']);
+        $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$expiry)->assertOk()
+            ->assertJsonPath('health.option_price_status', 'unavailable')->assertJsonPath('source_asof', null)
+            ->assertJsonPath('health.price_refresh_due', false);
+        $this->postJson('/api/prime-calculator', ['symbol' => 'ADBE'])->assertOk()->assertJsonPath('coalesced', true);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 1);
         $this->travel(5)->minutes();
         $this->assertSame('completed', $tick()->status);
         $first = $repository->expiryHead('ADBE', $expiry);

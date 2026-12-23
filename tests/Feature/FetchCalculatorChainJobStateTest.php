@@ -174,7 +174,7 @@ class FetchCalculatorChainJobStateTest extends TestCase
         $this->assertDatabaseCount('option_snapshots', 7);
     }
 
-    public function test_mixed_catalog_keeps_a_priced_expiry_without_freezing_membership_or_the_other_prices(): void
+    private function enableChainReads(): void
     {
         if (! Schema::hasTable('work_run_slots')) {
             Schema::create('work_run_slots', function (Blueprint $table): void {
@@ -183,6 +183,49 @@ class FetchCalculatorChainJobStateTest extends TestCase
             });
         }
         $this->withoutMiddleware();
+    }
+
+    public function test_never_priced_full_catalog_tracks_new_dates_and_reuses_fresh_unavailable_chains(): void
+    {
+        $this->enableChainReads();
+        $a = '2026-08-21';
+        $b = '2027-01-22';
+        $c = '2027-01-29';
+        $contract = static fn (string $expiry): array => [
+            'details' => ['expiration_date' => $expiry, 'strike_price' => 205, 'contract_type' => 'call'],
+            'implied_volatility' => 0.28, 'day' => [],
+        ];
+        $catalogs = [[$a], [$a, $b], [$a, $b, $c], ['2027-02-19']];
+        $this->fakeOptionResponses(array_map(fn ($dates) => array_map($contract, $dates), $catalogs));
+        foreach ($catalogs as $index => $dates) {
+            [$generation, $token] = $this->claim('ADBE', "never-priced-{$index}");
+            (new FetchCalculatorChainJob('ADBE', null, $generation, $token))->handle();
+            $this->assertSame('completed', $this->states->get('ADBE')['status']);
+            $this->assertTrue(app(CalculatorExecutionFreshness::class)->isFresh('ADBE', null, $this->now));
+            $expiry = end($dates);
+            foreach ([1, 2] as $view) {
+                $response = $this->getJson("/api/option-chain?symbol=ADBE&expiry={$expiry}")
+                    ->assertOk()->assertJsonPath('status', 'ok')->assertJsonPath('catalog_state', 'complete')
+                    ->assertJsonPath('run_state', 'complete')->assertJsonPath('resolved_expiry', $expiry)
+                    ->assertJsonPath('selected_chain_state', 'ready')->assertJsonPath('chain.0.mid', null)
+                    ->assertJsonPath('chain.0.iv', 0.28)->assertJsonPath('source_asof', null)
+                    ->assertJsonPath('publication.retained', false)->assertJsonPath('publication.source_asof', null)
+                    ->assertJsonPath('health.option_price_status', 'unavailable')->assertJsonPath('health.price_refresh_due', false);
+                $this->assertSame($dates, array_column($response->json('expirations'), 'value'));
+                $this->assertSame(array_fill(0, count($dates), null),
+                    array_column(array_column($response->json('expirations'), 'publication'), 'source_asof'));
+            }
+            $this->now = $index === 1 ? $this->now->addDay() : $this->now->addMinutes(15);
+            Carbon::setTestNow($this->now);
+        }
+        $this->assertDatabaseCount('option_snapshots', 0);
+        $this->assertDatabaseCount('calculator_publication_runs', 4);
+        Http::assertSentCount(8);
+    }
+
+    public function test_mixed_catalog_keeps_a_priced_expiry_without_freezing_membership_or_the_other_prices(): void
+    {
+        $this->enableChainReads();
         $a = '2026-08-21';
         $b = '2027-01-22';
         $c = '2026-08-28';

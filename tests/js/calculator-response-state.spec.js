@@ -310,6 +310,34 @@ describe('calculator API response states', () => {
         expect(axiosMock.post).toHaveBeenCalledTimes(1)
     })
 
+    it('allows manual entry on a newly listed unpriced date without priming each view', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        const expirations = [...januaryChain.expirations, {
+            value: '2027-01-29', label: 'Jan 29', dte: 37, readiness: 'ready',
+        }]
+        const unpriced = (expiry) => ({
+            ...januaryChain, expirations, resolved_expiry: expiry, source_asof: null,
+            health: { price_refresh_due: false, option_price_status: 'unavailable' },
+            chain: [{ ...januaryChain.chain[0], expiry, mid: null, contract_symbol: 'ADBE-' + expiry }],
+        })
+        axiosMock.get.mockResolvedValueOnce({ data: unpriced('2027-01-22') })
+            .mockResolvedValueOnce({ data: unpriced('2027-01-29') })
+            .mockResolvedValueOnce({ data: unpriced('2027-01-22') })
+        wrapper = mount(Calculator)
+        await flushPromises()
+        for (const label of ['Jan 29', 'Jan 22']) {
+            await wrapper.findAll('button').find((button) => button.text().includes(label)).trigger('click')
+            await flushPromises()
+            expect(wrapper.text()).toContain('Option prices unavailable')
+            expect(wrapper.get('#calculator-entry-price').element.value).toBe('')
+            await wrapper.get('#calculator-entry-price').setValue('3.25')
+            expect(wrapper.text()).toContain('Breakeven$208.25')
+        }
+        expect(axiosMock.get.mock.calls[1][1].params.expiry).toBe('2027-01-29')
+        expect(axiosMock.get).toHaveBeenCalledTimes(3)
+        expect(axiosMock.post).not.toHaveBeenCalled()
+    })
+
     it('honors freshness for newly discovered sparse chains', async () => {
         localStorage.setItem('calculator_last_symbol', 'ADBE')
         axiosMock.get.mockResolvedValue({ data: {

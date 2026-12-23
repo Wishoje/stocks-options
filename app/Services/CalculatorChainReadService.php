@@ -233,7 +233,8 @@ final class CalculatorChainReadService
                     'publication_generation' => $this->nullableInt($row['publication_generation']),
                     'publication_run_id' => $row['publication_run_id'],
                     'source' => $row['chain_source'],
-                    'source_asof' => $this->iso($row['publication_source_asof']),
+                    'source_asof' => $this->iso($row['publication_id'] === $row['catalog_run_publication_id']
+                        ? $row['catalog_run_source_asof'] : $row['publication_source_asof']),
                     'snapshot_at' => $this->iso($row['snapshot_at']),
                     'row_count' => $this->nullableInt($row['row_count']),
                     'catalog_source' => $row['catalog_source'],
