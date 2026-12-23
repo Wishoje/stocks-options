@@ -1,6 +1,6 @@
 # Daily disk maintenance
 
-Run `scripts/disk_maintenance.py` once per day at 04:00 America/New_York on each production host. Run the database portion only on the MySQL host. The job uses the OS scheduler and a local file lock, not a Laravel queue, Redis lock or database-backed scheduler.
+Run `scripts/disk_maintenance.py` once per day at 04:00 America/New_York on each production host. Run the database portion only on the web host with the local default MySQL database. The job uses the OS scheduler and a local file lock.
 
 ## Storage and policy
 
@@ -27,7 +27,7 @@ Eligible filesystem objects:
 - Recognized release directories older than 14 days, including every contained object. Preserve the active release, the two newest other releases and the previous release named in the latest deployment audit. Shared `.env` and storage symlinks are unlinked without following them.
 - Regular Forge-owned files older than seven days under `/tmp/node-compile-cache`. Other temporary files, application caches, sessions, uploaded files and backup archives are excluded.
 
-Only `option_snapshots`, `intraday_option_volumes` and `calculator_expiry_publication_rows` are eligible for compaction. No database rows are deleted by this command. Existing pruning jobs retain their current retention periods and schedule.
+Only `option_snapshots`, `calculator_expiry_publication_rows` and, in default routing mode, `intraday_option_volumes` are eligible for compaction. The web bridge always uses the local default database. An older release without the selector key retains the original web allowlist. A present selector must equal `default` exactly. [Worker routing](intraday-volume-worker.md), empty, null or malformed values exclude volumes from inspection and compaction even if an earlier plan included them. Update both private scripts when deploying this change. The worker's database maintenance option stays off. The daily 24-hour row prune follows the selected volume connection independently.
 
 Compaction requires a local InnoDB file-per-table table without fulltext indexes, at least 1 GiB and 30% estimated reclaimable allocation, and free data/temp filesystem space exceeding twice the estimated live table size plus a 128 MiB DDL log allowance and a 5 GiB reserve. Statistics are refreshed on the inspection connection. Estimates are conservative, not guarantees. The job rechecks immediately before DDL and skips a busy database. It explicitly requests online DDL with no copy/locking fallback and bounds lock waits to three seconds. A separate connection requests cancellation if free space falls below 5 GiB or runtime exceeds ten minutes. No further table starts after failure or incomplete cancellation. Cancellation and rollback can themselves take time.
 

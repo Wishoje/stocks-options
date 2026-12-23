@@ -3,11 +3,12 @@
 namespace App\Console\Commands;
 
 use App\Services\IntradayOptionVolumeIngestor;
+use App\Support\IntradayVolumeStore;
 use Carbon\Carbon;
 use Generator;
 use Illuminate\Console\Command;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Events\QueryExecuted;
-use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Throwable;
 
@@ -29,7 +30,8 @@ class BenchmarkIntradayWrites extends Command
             return $this->failure($exception->getMessage());
         }
 
-        if (DB::connection()->getDriverName() !== 'mysql') {
+        $connection = IntradayVolumeStore::connection();
+        if ($connection->getDriverName() !== 'mysql') {
             return $this->failure('This benchmark requires MySQL and the intraday_option_volumes schema.');
         }
 
@@ -38,8 +40,8 @@ class BenchmarkIntradayWrites extends Command
         $originalChunk = config('intraday_ingestion.chunk_size');
         $ownedTables = [];
         $meter = (object) ['table' => null, 'queries' => 0];
-        DB::listen(static function (QueryExecuted $query) use ($meter): void {
-            if ($meter->table !== null && str_contains($query->sql, '`'.$meter->table.'`')) {
+        $connection->listen(static function (QueryExecuted $query) use ($meter, $connection): void {
+            if ($query->connection === $connection && $meter->table !== null && str_contains($query->sql, '`'.$meter->table.'`')) {
                 $meter->queries++;
             }
         });
@@ -50,7 +52,7 @@ class BenchmarkIntradayWrites extends Command
             $bulkTable = 'gex_intraday_bench_bulk_'.$suffix;
             foreach ([$legacyTable, $bulkTable] as $table) {
                 $identifier = $this->temporaryIdentifier($table);
-                DB::statement('CREATE TEMPORARY TABLE '.$identifier.' LIKE `intraday_option_volumes`');
+                $connection->statement('CREATE TEMPORARY TABLE '.$identifier.' LIKE `intraday_option_volumes`');
                 $ownedTables[] = $table;
             }
 
@@ -74,6 +76,7 @@ class BenchmarkIntradayWrites extends Command
                     config()->set('intraday_ingestion.bulk_enabled', $mode === 'bulk');
                     $writer = new IntradayOptionVolumeIngestor($table);
                     $result[$mode] = $this->measure(
+                        $connection,
                         $table,
                         $meter,
                         fn (): int => $writer->ingestMany(
@@ -128,13 +131,13 @@ class BenchmarkIntradayWrites extends Command
             config()->set('intraday_ingestion.bulk_enabled', $originalBulk);
             config()->set('intraday_ingestion.chunk_size', $originalChunk);
             foreach (array_reverse($ownedTables) as $table) {
-                DB::statement('DROP TEMPORARY TABLE IF EXISTS '.$this->temporaryIdentifier($table));
+                $connection->statement('DROP TEMPORARY TABLE IF EXISTS '.$this->temporaryIdentifier($table));
             }
         }
     }
 
     /** @return array<string, int|float|string> */
-    private function measure(string $table, object $meter, callable $write): array
+    private function measure(Connection $connection, string $table, object $meter, callable $write): array
     {
         $meter->queries = 0;
         $meter->table = $table;
@@ -154,7 +157,7 @@ class BenchmarkIntradayWrites extends Command
         $queries = $meter->queries;
         $hash = hash_init('sha256');
         $count = 0;
-        foreach (DB::table($table)->orderBy('contract_symbol')->orderBy('captured_at')->cursor() as $row) {
+        foreach ($connection->table($table)->orderBy('contract_symbol')->orderBy('captured_at')->cursor() as $row) {
             $attributes = (array) $row;
             unset($attributes['id']);
             ksort($attributes);

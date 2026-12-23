@@ -1,8 +1,10 @@
 <?php
 
+use App\Support\IntradayVolumeStore;
+use Illuminate\Support\ConfigurationUrlParser;
 use Illuminate\Support\Str;
 
-return [
+$config = [
 
     /*
     |--------------------------------------------------------------------------
@@ -17,6 +19,8 @@ return [
     */
 
     'default' => env('DB_CONNECTION', 'sqlite'),
+
+    'intraday_volume_connection' => env('INTRADAY_VOLUME_DB_CONNECTION', 'default'),
 
     /*
     |--------------------------------------------------------------------------
@@ -200,3 +204,57 @@ return [
     ],
 
 ];
+
+// Keep an invalid selector intact but leave the worker unregistered. Only
+// volume consumers should fail, never the application or config:cache.
+if ($config['intraday_volume_connection'] !== IntradayVolumeStore::WORKER
+    || $config['default'] === IntradayVolumeStore::WORKER
+    || ! isset($config['connections'][$config['default']])) {
+    return $config;
+}
+
+// Compare the effective schema, but never inherit DB_URL, DB_SOCKET or
+// credentials. No omitted setting may connect to a local MySQL default.
+$main = (new ConfigurationUrlParser)->parseConfiguration($config['connections'][$config['default']]);
+$host = env('INTRADAY_VOLUME_DB_HOST');
+$port = env('INTRADAY_VOLUME_DB_PORT');
+$readTimeout = env('INTRADAY_VOLUME_DB_READ_TIMEOUT', '2');
+$database = env('INTRADAY_VOLUME_DB_DATABASE');
+$username = env('INTRADAY_VOLUME_DB_USERNAME');
+$password = env('INTRADAY_VOLUME_DB_PASSWORD');
+$ca = env('INTRADAY_VOLUME_DB_SSL_CA');
+if (! is_string($host) || ! filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+    || ! preg_match('/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|127\.)/', $host)
+    || ! is_string($port) || ! ctype_digit($port) || (int) $port < 1 || (int) $port > 65535
+    || ! is_string($readTimeout) || ! preg_match('/^([1-9]|[12][0-9]|30)$/D', $readTimeout)
+    || ! is_string($database) || ! preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $database)
+    || strcasecmp($database, $main['database']) === 0
+    || ! is_string($username) || trim($username) === '' || strcasecmp(trim($username), 'root') === 0
+    || ! is_string($password) || trim($password) === ''
+    || ($ca !== null && (! is_string($ca) || str_contains($ca, '://') || ! @is_file($ca) || ! @is_readable($ca)
+        || ! defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')))) {
+    return $config;
+}
+
+$config['connections'][IntradayVolumeStore::WORKER] = [
+    'driver' => 'mysql',
+    'host' => $host,
+    'port' => $port,
+    'read_timeout' => (int) $readTimeout,
+    'database' => $database,
+    'username' => $username,
+    'password' => $password,
+    'charset' => 'utf8mb4',
+    'collation' => 'utf8mb4_unicode_ci',
+    'timezone' => '+00:00',
+    'prefix' => '',
+    'prefix_indexes' => true,
+    'strict' => true,
+    'engine' => null,
+    'options' => $ca === null ? [] : [
+        PDO::MYSQL_ATTR_SSL_CA => $ca,
+        PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
+    ],
+];
+
+return $config;

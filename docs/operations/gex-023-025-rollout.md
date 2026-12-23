@@ -4,14 +4,15 @@
 
 Do not push this release into the automatic production deployment until a current database backup and restore procedure have been confirmed. The release includes three new snapshot-health tables. No production schema operation has been performed during local implementation.
 
-The web/MySQL release is `/home/forge/gexoptions.com/current`. The worker release is `/home/forge/stocks-options-ss7u2nu2.on-forge.com/current`. Use `php8.3` on both. Confirm both servers reach the intended commit before enabling a phase.
+Use `php8.3` in the current web and worker releases. Confirm both servers reach the intended commit before enabling a phase.
 
 ## Phase 1: additive index
 
-1. Record backup identifier, completion time, scope and restore procedure. Verify fresh free space on the database data/temp filesystems, not the worker disk. Check for long transactions and metadata-lock waits.
+1. Confirm the effective [intraday volume connection](intraday-volume-worker.md) on both releases. Record backup identifier, completion time, scope and restore procedure for the selected database. Check free space on its data and temp filesystems, long transactions and metadata-lock waits. Use worker measurements when `intraday_worker` is selected and web measurements in default mode.
 2. Deploy the reviewed code with new behavior flags disabled. Allow the normal web migration step to create the additive health tables. Do not enable tracking before both releases and the schema are ready.
-3. On the web/MySQL host, run `php8.3 artisan gex:indexes:intraday`. This is read-only. Review row count, schema, existing index and disk admission results.
-4. Only after preflight, apply with a 120-second outer deadline:
+3. From each release run `php8.3 artisan gex:indexes:intraday` without `--apply`. Review schema, row count and index compatibility. Prefer provisioning the matching index on the empty worker table before loading. If a compatible index already exists, stop here. Never add DDL privileges to the web SELECT-only or worker DML-only account.
+4. If an index is needed, arrange offline application by the database operator. Use a private, inactive copy of the reviewed code on the selected database host. Quiesce concurrent writes and maintenance. Keep the selector and target identical to the approved plan. Supply a separate, short-lived operator login with only the required inspection and DDL permissions in a protected, isolated environment. For worker mode use the dedicated `INTRADAY_VOLUME_DB_*` settings. Never edit a runtime environment, use its cache or put passwords in arguments. Follow the [staged cache checks](intraday-volume-worker.md#validate-outside-the-live-paths) with a separate operator-only `APP_CONFIG_CACHE` path. Verify server identity, `DATABASE()`, `CURRENT_USER()`, grants and the dry run again. Stop on any discrepancy or insufficient headroom.
+5. From that offline operator copy only, apply with a 120-second outer deadline.
 
    ```bash
    timeout 120 php8.3 artisan gex:indexes:intraday \
@@ -21,9 +22,9 @@ The web/MySQL release is `/home/forge/gexoptions.com/current`. The worker releas
    ```
 
    Replace both placeholders with verified evidence. Do not reuse a historical free-space value. The command does not independently verify these attestations.
-5. Re-run the read-only inspection. Verify the exact index, unchanged unique constraints, current IV results and prune query plan. Observe write latency, queue wait and database load.
+6. Verify the actual index and unchanged unique constraints before releasing the hold. Retire the operator login and its private environment and cache. Never promote that cache. Repeat the read-only inspection with each unchanged runtime login and verify grants. Check IV results and the prune query plan. Observe write latency, queue wait and database load.
 
-Admission refuses more than one million actual rows or insufficient space. Five seconds bounds metadata waiting, not total DDL duration. If timeout/disconnection occurs, inspect active DDL, metadata locks and index state before retrying; server cleanup can continue after the client exits. Leave an added index installed on application rollback. There is no automatic DROP path.
+Admission refuses more than one million actual rows or insufficient space. Metadata waiting is capped at five seconds. Check the isolated operator cache's `INTRADAY_VOLUME_DB_READ_TIMEOUT` on worker (30 seconds for local access, 2 if omitted). It can expire before the outer deadline. For a larger or slower table, stop and arrange a separately reviewed offline DBA plan. On timeout or disconnection, keep the hold and inspect active DDL, metadata locks and index state before any further attempt. Server cleanup can continue after the client exits. Leave an added index installed on application rollback. There is no automatic DROP path.
 
 Do not remove duplicates in this release. Observe at least one full release and market session, then review one removal at a time with fresh plans, write metrics and foreign-key/uniqueness evidence.
 

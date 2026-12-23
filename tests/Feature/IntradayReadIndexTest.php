@@ -106,6 +106,20 @@ class IntradayReadIndexTest extends MySqlTestCase
         $this->assertArrayNotHasKey(IntradayReadIndex::NAME, $report['existing_indexes']);
     }
 
+    public function test_worker_inspection_and_apply_use_the_same_mysql_fixture_with_a_different_default(): void
+    {
+        config([
+            'database.intraday_volume_connection' => 'intraday_worker',
+            'database.connections.intraday_worker' => config('database.connections.mysql'),
+            'database.connections.sqlite.database' => ':memory:',
+        ]);
+        DB::usingConnection('sqlite', function (): void {
+            $this->assertSame('planned', $this->index()->inspect()['status']);
+            $this->assertSame('applied', $this->index()->apply('fixture', self::FREE_BYTES)['status']);
+            $this->assertSame(IntradayReadIndex::NAME, $this->index()->inspect()['compatible_index']);
+        });
+    }
+
     #[DataProvider('conflictingIndexes')]
     public function test_same_name_with_any_conflicting_definition_refuses_before_ddl(string $definition): void
     {

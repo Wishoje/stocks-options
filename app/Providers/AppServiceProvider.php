@@ -3,6 +3,8 @@
 namespace App\Providers;
 
 use App\Support\CoordinationCache;
+use App\Support\IntradayVolumeStore;
+use App\Support\IntradayWorkerConnector;
 use App\Support\ProviderConcurrencyLimiter;
 use App\Support\QueueTelemetry;
 use Illuminate\Auth\Notifications\ResetPassword;
@@ -17,6 +19,7 @@ use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Queue\Events\QueueBusy;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
@@ -30,6 +33,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        if (config('database.connections.'.IntradayVolumeStore::WORKER.'.driver') === 'mysql') {
+            DB::extend(IntradayVolumeStore::WORKER, [IntradayWorkerConnector::class, 'make']);
+        }
+
         // One process-local priority stack supplies context to every Massive
         // request made beneath a queued or interactive operation.
         $this->app->singleton(ProviderConcurrencyLimiter::class);

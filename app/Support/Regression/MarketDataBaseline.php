@@ -2,6 +2,7 @@
 
 namespace App\Support\Regression;
 
+use App\Support\IntradayVolumeStore;
 use App\Support\Symbols;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -185,11 +186,11 @@ final class MarketDataBaseline
     /** @param array<int,string> $symbols */
     private function captureIntradayOptionVolumes(array $symbols, string $date): array
     {
-        if (! Schema::hasTable('intraday_option_volumes')) {
+        if (! IntradayVolumeStore::hasTable()) {
             return $this->missingTable();
         }
 
-        $rows = DB::table('intraday_option_volumes')
+        $rows = IntradayVolumeStore::connection()->table(IntradayVolumeStore::TABLE)
             ->whereIn('symbol', $symbols)
             ->whereDate('captured_at', $date)
             ->get([

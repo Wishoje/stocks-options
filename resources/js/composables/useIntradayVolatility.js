@@ -33,6 +33,10 @@ export function useIntradayVolatility(symbol, session, expiry) {
       if (cache.size > 12) cache.delete(cache.keys().next().value)
     } catch (cause) {
       if (run !== generation || cause?.code === 'ERR_CANCELED') return
+      if (cause?.response?.status === 503 && cause.response.data?.status === 'unavailable') {
+        error.value = 'IV and skew are temporarily unavailable. Try refreshing this panel.'
+        return
+      }
       error.value = cause?.response?.status === 429 ? 'Please wait a moment, then refresh IV and skew.' : 'IV and skew could not load. Try refreshing this panel.'
     } finally {
       if (run === generation) {

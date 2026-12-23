@@ -3,16 +3,31 @@
 namespace App\Services;
 
 use App\Support\IntradayReadIndex;
+use App\Support\IntradayVolumeStore;
 use App\Support\MarketSession;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 class IntradayVolatilityService
 {
     public const MODEL = 'same-expiry-delta-interpolation.v1';
+
+    public function emptyResult(string $symbol, ?string $session, ?string $expiry, string $status): array
+    {
+        return ['schema_version' => 'intraday-volatility.v1', 'model_version' => self::MODEL,
+            'symbol' => $symbol, 'session' => $session, 'expiry' => $expiry, 'expiries' => [], 'readings' => [],
+            'generated_at' => now('UTC')->toIso8601String(), 'timestamp_basis' => 'collection_time',
+            'source_observed_at' => null, 'status' => $status, 'summary' => null,
+            'units' => ['iv' => 'percent', 'skew' => 'percentage_points', 'change' => 'percentage_points'],
+            'method' => ['iv' => 'Mean of call and put IV at absolute delta 0.50.',
+                'skew' => 'Put IV at delta -0.25 minus call IV at delta +0.25.',
+                'interpolation' => 'Linear in absolute delta, within observed brackets only; maximum bracket width 0.20 and maximum distance to each endpoint 0.10.',
+                'time' => 'Recorded times are collection times, not exchange timestamps. Inputs come from delayed intraday updates.',
+                'session_window' => 'Start 15 minutes after the regular-session open to avoid anchoring to pre-open delayed pricing; end 15 minutes after the regular-session close.',
+                'baseline' => 'First available reading for each metric in this session and expiration; not necessarily the market open.'],
+            'historical_outcome_eligible' => false];
+    }
 
     public function build(string $symbol, ?string $session = null, ?string $expiry = null): array
     {
@@ -22,18 +37,7 @@ class IntradayVolatilityService
         $latest = (clone $query)
             ->where('captured_at', '<=', $cutoff)->orderByDesc('captured_at')->value('captured_at');
         $session ??= $latest ? CarbonImmutable::parse($latest, 'UTC')->setTimezone('America/New_York')->toDateString() : null;
-        $result = ['schema_version' => 'intraday-volatility.v1', 'model_version' => self::MODEL,
-            'symbol' => $symbol, 'session' => $session, 'expiry' => $expiry, 'expiries' => [], 'readings' => [],
-            'generated_at' => now('UTC')->toIso8601String(), 'timestamp_basis' => 'collection_time',
-            'source_observed_at' => null, 'status' => 'no_readings', 'summary' => null,
-            'units' => ['iv' => 'percent', 'skew' => 'percentage_points', 'change' => 'percentage_points'],
-            'method' => ['iv' => 'Mean of call and put IV at absolute delta 0.50.',
-                'skew' => 'Put IV at delta -0.25 minus call IV at delta +0.25.',
-                'interpolation' => 'Linear in absolute delta, within observed brackets only; maximum bracket width 0.20 and maximum distance to each endpoint 0.10.',
-                'time' => 'Recorded times are collection times, not exchange timestamps. Inputs come from delayed intraday updates.',
-                'session_window' => 'Start 15 minutes after the regular-session open to avoid anchoring to pre-open delayed pricing; end 15 minutes after the regular-session close.',
-                'baseline' => 'First available reading for each metric in this session and expiration; not necessarily the market open.'],
-            'historical_outcome_eligible' => false];
+        $result = $this->emptyResult($symbol, $session, $expiry, 'no_readings');
         if (! $session) {
             return $result;
         }
@@ -120,13 +124,27 @@ class IntradayVolatilityService
 
     private function query(): Builder
     {
-        $query = DB::table('intraday_option_volumes');
-        if (DB::connection()->getDriverName() === 'mysql') {
+        $connection = IntradayVolumeStore::connection();
+        $query = $connection->table(IntradayVolumeStore::TABLE);
+        if ($connection->getDriverName() === 'mysql') {
             // MySQL can prefer the expiry-only index and scan every symbol's history.
             // Reuse the existing additive read index; do not perform DDL on a web request.
-            $key = 'intraday-volatility:index:'.hash('sha256', DB::connection()->getDatabaseName());
-            $index = Cache::remember($key, 3600, fn () => Schema::hasIndex('intraday_option_volumes', IntradayReadIndex::NAME)
-                ? IntradayReadIndex::NAME : 'intraday_option_volumes_symbol_index');
+            $key = IntradayVolumeStore::cacheKey('intraday-volatility:index:'.hash('sha256', $connection->getDatabaseName()));
+            $index = Cache::remember($key, 3600, function () use ($connection) {
+                $indexes = $connection->getSchemaBuilder()->getIndexListing(IntradayVolumeStore::TABLE);
+                if (in_array(IntradayReadIndex::NAME, $indexes, true)) {
+                    return IntradayReadIndex::NAME;
+                }
+
+                $fallback = 'intraday_option_volumes_symbol_index';
+                if (IntradayVolumeStore::connectionName() === IntradayVolumeStore::WORKER && ! in_array($fallback, $indexes, true)) {
+                    // Metadata queries can return an empty list for a missing
+                    // table. Do not cache an unusable index for an hour.
+                    throw new \RuntimeException('Intraday worker read index is unavailable.');
+                }
+
+                return $fallback;
+            });
             $query->forceIndex($index);
         }
 

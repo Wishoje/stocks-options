@@ -56,6 +56,16 @@ try {
         emit(['sent' => true, 'transport' => $mailer]);
         exit(0);
     }
+    // Filesystem admission and cancellation belong to this host's default
+    // database only. Rebuild the allowlist on every invocation, including
+    // compact, in case a release switched after the initial inspection.
+    $tables = ['option_snapshots', 'calculator_expiry_publication_rows'];
+    // The private bridge also runs against pre-routing releases. Only an
+    // absent key or the literal default selector admits the web table.
+    $volumesOnDefault = config('database.intraday_volume_connection', 'default') === 'default';
+    if ($volumesOnDefault) {
+        $tables[] = 'intraday_option_volumes';
+    }
     $db = Illuminate\Support\Facades\DB::connection();
     $db->statement('SET SESSION information_schema_stats_expiry=0');
     $db->statement('SET SESSION lock_wait_timeout=3');
@@ -66,15 +76,16 @@ try {
     if (! $local) {
         throw new RuntimeException('Refusing database maintenance on a remote or unsupported MySQL host.');
     }
-    $tables = ['option_snapshots', 'intraday_option_volumes', 'calculator_expiry_publication_rows'];
     if ($operation === 'inspect') {
+        $placeholders = implode(',', array_fill(0, count($tables), '?'));
         $rows = $db->select("SELECT t.TABLE_NAME AS table_name, t.ENGINE AS engine,
             t.DATA_LENGTH+t.INDEX_LENGTH AS live_bytes, t.DATA_FREE AS reusable_bytes,
             s.FILE_SIZE AS file_bytes, s.SPACE_TYPE AS space_type,
             (SELECT COUNT(*) FROM information_schema.STATISTICS i WHERE i.TABLE_SCHEMA=t.TABLE_SCHEMA AND i.TABLE_NAME=t.TABLE_NAME AND i.INDEX_TYPE='FULLTEXT') AS fulltext_indexes
             FROM information_schema.TABLES t JOIN information_schema.INNODB_TABLESPACES s ON s.NAME=CONCAT(t.TABLE_SCHEMA,'/',t.TABLE_NAME)
-            WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN (?,?,?)", $tables);
-        emit(['local_database' => true, 'datadir' => $server->datadir, 'tmpdir' => $server->tmpdir,
+            WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ($placeholders)", $tables);
+        emit(['local_database' => true, 'intraday_volumes_on_default' => $volumesOnDefault,
+            'datadir' => $server->datadir, 'tmpdir' => $server->tmpdir,
             'active_transactions' => (int) $db->selectOne('SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX')->n,
             'long_queries' => (int) $db->selectOne("SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE ID<>CONNECTION_ID() AND COMMAND IN ('Query','Execute') AND INFO IS NOT NULL AND TIME>=5")->n,
             'pending_metadata_locks' => (int) $db->selectOne("SELECT COUNT(*) AS n FROM performance_schema.metadata_locks WHERE LOCK_STATUS='PENDING'")->n,

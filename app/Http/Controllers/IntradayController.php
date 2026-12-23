@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Exceptions\WorkRunRateLimited;
 use App\Support\IntradayCompositeCache;
 use App\Support\IntradayFreshness;
+use App\Support\IntradayVolumeStore;
 use App\Support\Market;
 use App\Support\MarketSession;
 use App\Support\OptionLiveTotalsRepository;
@@ -16,7 +17,6 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Schema;
 use Throwable;
 
 class IntradayController extends Controller
@@ -442,7 +442,7 @@ class IntradayController extends Controller
         // the first request does not synchronously rebuild a heavy symbol.
         IntradayCompositeCache::promoteLegacy($cacheKey, $staleSeconds);
 
-        $data = Cache::flexible($cacheKey, [$freshSeconds, $staleSeconds], function () use ($symbol, $tradeDate) {
+        $data = IntradayCompositeCache::remember($cacheKey, [$freshSeconds, $staleSeconds], function () use ($symbol, $tradeDate) {
             // 1) Intraday volume & premium by strike (today)
             $rows = DB::table('option_live_counters')
                 ->where('symbol', $symbol)
@@ -512,7 +512,8 @@ class IntradayController extends Controller
             unset($row);
 
             // 4) repriced GEX
-            $repriced = $this->repricedGexCompute($symbol, array_values($byK));
+            $iv = $this->latestIvByStrike($symbol);
+            $repriced = $this->repricedGexCompute($symbol, array_values($byK), $iv ?? []);
             foreach ($repriced as $k => $vals) {
                 if (isset($byK[$k])) {
                     $byK[$k]['net_gex_live'] = $vals['net_gex_live'];
@@ -534,6 +535,7 @@ class IntradayController extends Controller
             $asofCarbon = $asof ? \Carbon\Carbon::parse($asof) : null;
 
             return [
+                ...($iv === null ? ['iv_status' => 'unavailable'] : []),
                 'open' => $this->isMarketOpen(),
                 'asof' => $asof,
                 'stale_seconds' => $asofCarbon
@@ -554,7 +556,7 @@ class IntradayController extends Controller
 
         // EOD OI can produce strikes before a cold symbol has any live rows.
         // Do not let an unready response mask the queued intraday publication.
-        if (($data['asof'] ?? null) === null) {
+        if (($data['asof'] ?? null) === null && ! isset($data['iv_status'])) {
             IntradayCompositeCache::forgetUnready($cacheKey);
         }
 
@@ -579,7 +581,7 @@ class IntradayController extends Controller
             $data = array_replace($data, app(IntradayFreshness::class)->metadata($symbol, $tradeDate, ($data['asof'] ?? null) !== null));
         }
 
-        return response()->json($data);
+        return response()->json($data, 200, isset($data['iv_status']) ? ['Cache-Control' => 'no-store'] : []);
     }
 
     /**
@@ -592,8 +594,8 @@ class IntradayController extends Controller
         $preferredTradeDate = $this->tradingDate(now());
         $tradeDate = $this->resolveTradeDate($symbol, $preferredTradeDate);
 
-        $cacheKey = "intraday:repricedGex:{$symbol}:{$tradeDate}";
-        $data = Cache::remember($cacheKey, now()->addSeconds(self::REPRICED_CACHE_SECONDS), function () use ($symbol) {
+        $cacheKey = IntradayCompositeCache::repricedKey($symbol, $tradeDate);
+        $data = IntradayCompositeCache::remember($cacheKey, self::REPRICED_CACHE_SECONDS, function () use ($symbol) {
             // build 'byK' minimal with OI
             $eodOi = $this->eodOiByStrike($symbol);
             $byK = [];
@@ -604,7 +606,8 @@ class IntradayController extends Controller
                     'oi_put_eod' => (int) ($oi['put'] ?? 0),
                 ];
             }
-            $repr = $this->repricedGexCompute($symbol, $byK);
+            $iv = $this->latestIvByStrike($symbol);
+            $repr = $this->repricedGexCompute($symbol, $byK, $iv ?? []);
             $items = [];
             foreach ($repr as $k => $vals) {
                 $items[] = [
@@ -615,10 +618,10 @@ class IntradayController extends Controller
             }
             usort($items, fn ($a, $b) => $a['strike'] <=> $b['strike']);
 
-            return ['items' => $items];
+            return ['items' => $items, ...($iv === null ? ['iv_status' => 'unavailable'] : [])];
         });
 
-        return response()->json($data);
+        return response()->json($data, 200, isset($data['iv_status']) ? ['Cache-Control' => 'no-store'] : []);
     }
 
     /** ---------- helpers ---------- */
@@ -678,13 +681,11 @@ class IntradayController extends Controller
      *
      * net_gex = (call_oi - put_oi) * contract_mult * S^2 * gamma(S,K,σ,τ)
      */
-    private function repricedGexCompute(string $symbol, array $byK): array
+    private function repricedGexCompute(string $symbol, array $byK, array $ivMap): array
     {
         // live underlying spot (fallback to last cached)
         $S = $this->currentSpot($symbol) ?? 100.0;
 
-        // map of IV by strike (quick sample from latest intraday snapshots, if you have them)
-        $ivMap = $this->latestIvByStrike($symbol); // [strike_str => iv]
         // time to expiry: use next weekly as an anchor (in years)
         $tau = $this->approxTimeToNearestExpiryYears($symbol) ?? (1.0 / 365.0); // fallback ~1 day
 
@@ -730,28 +731,28 @@ class IntradayController extends Controller
         return $phi * exp(-$q * $tau) / (max(1e-12, $S) * $sigma * $sqrtTau);
     }
 
-    private function latestIvByStrike(string $symbol): array
+    private function latestIvByStrike(string $symbol): ?array
     {
         if (! $this->isMarketOpen()) {
             return [];
         }
 
-        if (! Schema::hasTable('intraday_option_volumes')) {
+        if (config('database.intraday_volume_connection') === 'default' && ! IntradayVolumeStore::hasTable()) {
             return [];
         }
 
         $bucket = now('UTC')->format('YmdHi');
-        $cacheKey = "intraday:ivByStrike:{$symbol}:{$bucket}";
+        $cacheKey = IntradayVolumeStore::cacheKey("intraday:ivByStrike:{$symbol}:{$bucket}");
 
-        return Cache::remember($cacheKey, now()->addSeconds(self::IV_CACHE_SECONDS), function () use ($symbol) {
+        return IntradayVolumeStore::rememberRead($cacheKey, self::IV_CACHE_SECONDS, function () use ($symbol) {
             // Use a tighter lookback so SPY/QQQ scans don't overwhelm DB under load.
             $since = now()->subMinutes(self::IV_LOOKBACK_MINUTES);
 
-            $rows = DB::table('intraday_option_volumes')
+            $rows = IntradayVolumeStore::connection()->table(IntradayVolumeStore::TABLE)
                 ->where('symbol', $symbol)
                 ->where('captured_at', '>=', $since)
                 ->whereNotNull('implied_volatility')
-                ->select('strike_price as strike', DB::raw('AVG(implied_volatility) as iv'))
+                ->selectRaw('strike_price as strike, AVG(implied_volatility) as iv')
                 ->groupBy('strike_price')
                 ->get();
 

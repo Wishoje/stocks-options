@@ -201,6 +201,9 @@ def compact(config, site, plan):
     fresh = bridge(config, site, 'inspect')
     if not fresh['local_database'] or fresh['active_transactions'] or fresh['long_queries'] or fresh['pending_metadata_locks']:
         return {'table': plan['table'], 'result': 'database_busy'}
+    if plan['table'] == 'intraday_option_volumes' and fresh.get('intraday_volumes_on_default') is False:
+        # A release can move intraday storage between inspection and admission.
+        return {'table': plan['table'], 'result': 'no_longer_local'}
     table = next(t for t in fresh['tables'] if t['table_name'] == plan['table'])
     checked = compaction_plan(table, min(disk_usage(fresh['datadir'])['free_bytes'], disk_usage(fresh['tmpdir'])['free_bytes']))
     if not checked['eligible']:

@@ -149,6 +149,16 @@ class DiskMaintenanceTest(unittest.TestCase):
         self.assertEqual('database_busy', result['result'])
         process.assert_not_called()
 
+    def test_switched_intraday_table_is_excluded_even_from_a_previous_plan(self):
+        metadata = {'local_database': True, 'intraday_volumes_on_default': False,
+                    'active_transactions': 0, 'long_queries': 0,
+                    'pending_metadata_locks': 0, 'tables': [self.table(table_name='option_snapshots')]}
+        with patch.object(maintenance, 'bridge', return_value=metadata), \
+                patch.object(maintenance.subprocess, 'Popen') as process:
+            result = maintenance.compact(self.config, self.site, {'table': 'intraday_option_volumes'})
+        self.assertEqual('no_longer_local', result['result'])
+        process.assert_not_called()
+
     def test_compaction_is_not_started_during_market_hours(self):
         metadata = {'local_database': True, 'datadir': str(self.site), 'tmpdir': str(self.site), 'tables': [self.table()]}
         full = {'used_percent': 85, 'free_bytes': 20 * maintenance.GIB, 'total_bytes': 130 * maintenance.GIB}

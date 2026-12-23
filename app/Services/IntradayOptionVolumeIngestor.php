@@ -3,14 +3,14 @@
 namespace App\Services;
 
 use App\Models\IntradayOptionVolume;
+use App\Support\IntradayVolumeStore;
 use Carbon\Carbon;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
 class IntradayOptionVolumeIngestor
 {
-    public function __construct(private readonly string $table = 'intraday_option_volumes') {}
+    public function __construct(private readonly string $table = IntradayVolumeStore::TABLE) {}
 
     /** Persist bounded chunks; successful chunks survive a later chunk failure. */
     public function ingestMany(iterable $contracts, string $requestId, Carbon $capturedAt): int
@@ -59,7 +59,8 @@ class IntradayOptionVolumeIngestor
         $updates = array_values(array_diff(array_keys($rows[0]), [
             'contract_symbol', 'captured_at', 'created_at',
         ]));
-        DB::transaction(fn () => DB::table($this->table)->upsert(
+        $connection = IntradayVolumeStore::connection();
+        $connection->transaction(fn () => $connection->table($this->table)->upsert(
             $rows, ['contract_symbol', 'captured_at'], $updates
         ), 3);
     }
