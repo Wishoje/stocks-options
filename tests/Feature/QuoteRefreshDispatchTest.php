@@ -290,6 +290,30 @@ class QuoteRefreshDispatchTest extends MySqlTestCase
         $this->assertDatabaseCount('work_runs', 3);
     }
 
+    public function test_product_universe_quote_dispatch_deduplicates_saved_symbols_and_skips_fresh_quotes(): void
+    {
+        config(['product_universe.enabled' => true, 'product_universe.symbols' => ['AVGO', ' avgo ', 'NFLX', 'SPY']]);
+        foreach ([' spy ', 'QQQ'] as $symbol) {
+            DB::table('watchlists')->insert([
+                'user_id' => User::factory()->create()->id, 'symbol' => $symbol, 'timeframe' => '14d',
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        DB::table('hot_option_symbols')->insert([
+            ['trade_date' => '2026-09-08', 'symbol' => 'SPY', 'rank' => 1],
+            ['trade_date' => '2026-09-08', 'symbol' => 'TSLA', 'rank' => 2],
+        ]);
+        $this->state('NFLX', ['captured_at' => now('UTC'), 'ingestion_completed_at' => now('UTC')]);
+
+        $this->artisan('prices:refresh --source=both --limit=400')->assertSuccessful();
+        $this->artisan('prices:refresh --source=both --limit=400')->assertSuccessful();
+
+        $expected = ['AVGO', 'QQQ', 'SPY', 'TSLA'];
+        Bus::assertDispatchedTimes(FetchUnderlyingQuotesJob::class, 1);
+        Bus::assertDispatched(FetchUnderlyingQuotesJob::class, fn ($job): bool => $job->symbols === $expected);
+        $this->assertSame($expected, WorkRun::orderBy('symbol')->pluck('symbol')->all());
+    }
+
     public function test_disabled_flag_preserves_legacy_command_batches_without_durable_claims(): void
     {
         config()->set('quote_refresh.enabled', false);

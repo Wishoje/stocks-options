@@ -198,6 +198,24 @@ class IntradaySingletonDispatchTest extends MySqlTestCase
         $this->assertDatabaseCount('work_runs', 15);
     }
 
+    public function test_product_universe_scheduler_shares_one_intraday_run_per_symbol_across_ticks(): void
+    {
+        config(['product_universe.enabled' => true, 'product_universe.symbols' => ['AVGO', ' avgo ', 'SPY']]);
+        $this->seedWatchlist([' spy ', 'SPY', 'aapl']);
+        $event = collect(app(Schedule::class)->events())->firstWhere('description', 'intraday:polygon:pull');
+        $event->run($this->app);
+        $this->travel(5)->minutes();
+        $event->run($this->app);
+
+        $jobs = $this->queuedJobs();
+        $this->assertSame([['AAPL'], ['AVGO'], ['SPY']], array_column($jobs, 'symbols'));
+        foreach ($jobs as $job) {
+            $this->assertSame(QueueLanes::intraday($job->symbols[0]), $job->queue);
+            $this->assertDatabaseHas('work_runs', ['id' => $job->workRunId, 'symbol' => $job->symbols[0]]);
+        }
+        $this->assertDatabaseCount('work_runs', 3);
+    }
+
     public function test_warmup_deduplicates_ranked_symbols_before_limit_and_preserves_current_session(): void
     {
         $this->seedHotSymbols(['AAPL', ' aapl', 'SPY', 'MSFT'], '2026-09-03');
