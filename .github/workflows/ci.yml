@@ -37,7 +37,7 @@ jobs:
             redis:
                 image: redis:7-alpine
                 ports:
-                    - 6379:6379
+                    - '127.0.0.1:16379:6379'
                 options: >-
                     --health-cmd="redis-cli ping"
                     --health-interval=10s
@@ -63,7 +63,9 @@ jobs:
             QUEUE_MONITOR_ENABLED: 'false'
             REDIS_CLIENT: phpredis
             REDIS_HOST: 127.0.0.1
-            REDIS_PORT: '6379'
+            REDIS_PORT: '16379'
+            TEST_REDIS_HOST: 127.0.0.1
+            TEST_REDIS_PORT: '16379'
             SESSION_DRIVER: array
 
         steps:
@@ -74,7 +76,7 @@ jobs:
               uses: shivammathur/setup-php@v2
               with:
                   php-version: '8.3'
-                  extensions: bcmath, curl, mbstring, pcntl, pdo_mysql, pdo_sqlite, redis
+                  extensions: bcmath, curl, gd, mbstring, pcntl, pdo_mysql, pdo_sqlite, redis
                   coverage: none
 
             - name: Validate Composer metadata
@@ -82,6 +84,11 @@ jobs:
 
             - name: Install PHP dependencies
               run: composer install --no-interaction --no-progress --prefer-dist
+
+            - name: Allow rollback test triggers in the disposable MySQL service
+              run: |
+                  docker exec "${{ job.services.mysql.id }}" sh -c \
+                    'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SET GLOBAL log_bin_trust_function_creators = 1;"'
 
             - name: Verify MySQL migrations
               run: php artisan migrate:fresh --force --no-interaction

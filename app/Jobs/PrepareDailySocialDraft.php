@@ -7,23 +7,16 @@ use App\Support\Social\SocialSchedule;
 use App\Support\Social\SocialWorkflow;
 use DomainException;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
-use Illuminate\Contracts\Queue\ShouldQueue;
-use Illuminate\Foundation\Queue\Queueable;
 
-class PrepareDailySocialDraft implements ShouldBeUnique, ShouldQueue
+class PrepareDailySocialDraft extends SocialJob implements ShouldBeUnique
 {
-    use Queueable;
-
-    public int $tries = 1;
-
     public int $timeout = 180;
 
     public int $uniqueFor = 300;
 
     public function __construct(public string $session, public string $slot, public string $preparedOn)
     {
-        $this->onConnection(config('social.connection'));
-        $this->onQueue(config('social.queue', 'default'));
+        parent::__construct();
     }
 
     public function uniqueId(): string

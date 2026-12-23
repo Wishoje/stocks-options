@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Http\Middleware\EnsureEodHealthAccess;
 use App\Http\Middleware\EnsureFeature;
+use App\Http\Middleware\EnsureLocalWallReview;
+use App\Http\Middleware\EnsureSetupStudyAccess;
 use App\Http\Middleware\EnsureSubscribed;
 use App\Http\Middleware\EnsureWorkRunFeature;
 use App\Models\User;
@@ -84,6 +86,9 @@ class AuthenticatedProductRouteBoundaryTest extends TestCase
         foreach (self::productRouteProvider() as [$method, $uri]) {
             $expected[] = $method.' '.$this->matchedRoute($method, $uri)->uri();
         }
+        foreach (self::researchRouteProvider() as [$method, $uri]) {
+            $expected[] = $method.' '.$this->matchedRoute($method, $uri)->uri();
+        }
         foreach (self::diagnosticRouteProvider() as [$uri]) {
             $expected[] = 'GET '.$this->matchedRoute('GET', $uri)->uri();
         }
@@ -138,6 +143,28 @@ class AuthenticatedProductRouteBoundaryTest extends TestCase
             EnsureEodHealthAccess::class,
         ]);
         $this->assertContains(ThrottleRequests::class.':market-data-read', $middleware);
+    }
+
+    public function test_wall_audit_is_also_restricted_to_the_local_environment(): void
+    {
+        $this->assertContains(EnsureLocalWallReview::class, $this->resolvedMiddleware('GET', '/api/wall-foundation/audit'));
+        $this->getJson('/api/wall-foundation/audit')->assertUnauthorized();
+        $this->actingAs($this->subscribedUser('price_route_boundary_all'))
+            ->getJson('/api/wall-foundation/audit')->assertNotFound();
+    }
+
+    #[DataProvider('researchRouteProvider')]
+    public function test_private_research_requires_a_subscribed_study_owner(string $method, string $uri): void
+    {
+        $middleware = $this->resolvedMiddleware($method, $uri);
+        $this->assertMiddlewareIncludesInOrder($middleware, [
+            Authenticate::class.':sanctum',
+            EnsureSubscribed::class,
+            EnsureSetupStudyAccess::class,
+        ]);
+        if (str_ends_with($uri, '/refresh')) {
+            $this->assertContains(ThrottleRequests::class.':2,1', $middleware);
+        }
     }
 
     public function test_identity_routes_are_authentication_only(): void
@@ -287,6 +314,10 @@ class AuthenticatedProductRouteBoundaryTest extends TestCase
     {
         $appReads = [
             '/api/gex-levels?symbol=SPY&timeframe=14d',
+            '/api/wall-intelligence?symbol=SPY',
+            '/api/gamma-profile?symbol=SPY',
+            '/api/gex-expiry-strike?symbol=SPY',
+            '/api/dex-by-strike?symbol=SPY',
             '/api/symbols?q=SPY',
             '/api/symbol/status?symbol=SPY&timeframe=14d',
             '/api/watchlist',
@@ -308,6 +339,9 @@ class AuthenticatedProductRouteBoundaryTest extends TestCase
             '/api/ua?symbol=SPY',
         ];
         $intradayReads = [
+            '/api/intraday/volatility?symbol=SPY',
+            '/api/intraday/walls?symbol=SPY',
+            '/api/intraday/wall-watchlist',
             '/api/intraday/summary?symbol=SPY',
             '/api/intraday/volume-by-strike?symbol=SPY',
             '/api/intraday/ua?symbol=SPY',
@@ -330,11 +364,28 @@ class AuthenticatedProductRouteBoundaryTest extends TestCase
         foreach ($intradayReads as $uri) {
             $routes['intraday read '.$uri] = ['GET', $uri, 'intraday.access', 'market-data-read'];
         }
+        $routes['local wall audit'] = ['GET', '/api/wall-foundation/audit', 'app.access', '10,1'];
         $routes['intraday work'] = ['POST', '/api/intraday/pull', 'intraday.access', 'work-start'];
         $routes['scanner read'] = ['GET', '/api/hot-options', 'scanner.access', 'market-data-read'];
         $routes['scanner computation'] = ['POST', '/api/scanner/walls', 'scanner.access', 'market-data-read'];
         $routes['calculator read'] = ['GET', '/api/option-chain?symbol=SPY', 'calculator.access', 'market-data-read'];
         $routes['calculator work'] = ['POST', '/api/prime-calculator', 'calculator.access', 'work-start'];
+
+        return $routes;
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function researchRouteProvider(): array
+    {
+        $routes = [];
+        foreach (['setup-study', 'swing-research', 'intraday-research'] as $area) {
+            $routes[$area.' report'] = ['GET', '/api/'.$area];
+            $routes[$area.' refresh'] = ['POST', '/api/'.$area.'/refresh'];
+        }
+        foreach (['swing-research', 'intraday-research'] as $area) {
+            $routes[$area.' alerts'] = ['GET', '/api/'.$area.'/alerts'];
+            $routes[$area.' mark read'] = ['POST', '/api/'.$area.'/alerts/'.str_repeat('a', 64).'/read'];
+        }
 
         return $routes;
     }

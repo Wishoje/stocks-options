@@ -5,11 +5,16 @@ namespace Tests\Unit;
 use App\Jobs\BuildAiExportJob;
 use App\Jobs\FetchOptionChainDataJob;
 use App\Jobs\FetchPolygonIntradayOptionsJob;
+use App\Jobs\GenerateSocialDraft;
+use App\Jobs\PrepareDailySocialDraft;
 use App\Jobs\PricesBackfillJob;
 use App\Jobs\PricesDailyJob;
+use App\Jobs\PublishSocialPost;
 use App\Jobs\QueueJob;
 use Carbon\Carbon;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Support\Facades\Queue;
 use ReflectionClass;
 use Tests\TestCase;
 
@@ -250,6 +255,31 @@ class QueueContractTest extends TestCase
         } finally {
             Carbon::setTestNow();
         }
+    }
+
+    public function test_social_jobs_keep_one_attempt_even_when_provider_backpressure_is_enabled(): void
+    {
+        config(['provider_backpressure.enabled' => true, 'social.connection' => 'sync', 'social.queue' => 'social']);
+        $draft = new GenerateSocialDraft('2026-09-21', 'primary');
+        $daily = new PrepareDailySocialDraft('2026-09-21', 'primary', '2026-09-20');
+        $publish = new PublishSocialPost(42);
+        $queue = Queue::connection('sync');
+
+        foreach ([$draft, $daily, $publish] as $job) {
+            $this->assertSame('sync', $job->connection);
+            $this->assertSame('social', $job->queue);
+            $this->assertSame(1, $queue->getJobTries($job));
+            $this->assertNull($queue->getJobExpiration($job));
+            $this->assertSame([], $job->middleware());
+            $this->assertSame($job->idempotencyKey(), unserialize(serialize($job))->idempotencyKey());
+        }
+        $this->assertInstanceOf(ShouldBeUnique::class, $draft);
+        $this->assertInstanceOf(ShouldBeUnique::class, $daily);
+        $this->assertSame('2026-09-21:primary', $draft->uniqueId());
+        $this->assertSame('daily-social:2026-09-21:primary:2026-09-20', $daily->uniqueId());
+        $this->assertNotSame($draft->idempotencyKey(), (new GenerateSocialDraft('2026-09-21', 'qqq'))->idempotencyKey());
+        $this->assertNotSame($daily->idempotencyKey(), (new PrepareDailySocialDraft('2026-09-21', 'primary', '2026-09-21'))->idempotencyKey());
+        $this->assertNotSame($publish->idempotencyKey(), (new PublishSocialPost(43))->idempotencyKey());
     }
 
     public function test_exports_use_the_long_connection_and_dedicated_queue(): void
