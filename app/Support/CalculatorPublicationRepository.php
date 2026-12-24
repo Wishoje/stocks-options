@@ -514,7 +514,7 @@ final class CalculatorPublicationRepository
             if ($expected > 0 && ! $priced
                 && (! $head || $this->canAdvanceHead($head, (int) $run->generation, $sourceAsOf, $priced, catalog: true))
                 && $this->menuHasPrices($run, $head, $exchangeDate)
-                && ! $this->newerMemberHasPrices($run, $exchangeDate)) {
+                && ! $this->proposedMenuHasWinningPrice($run, $exchangeDate)) {
                 $this->markRunFailed($runId, 'option_prices_unavailable',
                     'No option prices were published for the replacement catalog.', $at);
 
@@ -1191,16 +1191,21 @@ final class CalculatorPublicationRepository
         return ($ids !== [] && $this->publicationsHavePrices($ids)) || $this->rowsHavePrices($legacy);
     }
 
-    // A newer winner can supply a price for the proposed menu. Its price does
-    // not belong to this run and cannot relax the catalog's source-time check.
-    private function newerMemberHasPrices(object $run, string $exchangeDate): bool
+    // A concurrent winner or an existing head that beat a delayed quote can
+    // price the menu. Neither supplies a new source time for this catalog.
+    private function proposedMenuHasWinningPrice(object $run, string $exchangeDate): bool
     {
-        $ids = DB::table('calculator_expiry_heads')->where('symbol', $run->symbol)
-            ->where('expiration', '>=', $exchangeDate)
-            ->whereIn('expiration', DB::table('calculator_run_expirations')
-                ->where('run_id', $run->id)->select('expiration'))
-            ->where('current_generation', '>', $run->generation)
-            ->orderBy('expiration')->lockForUpdate()->pluck('current_publication_id')->all();
+        // A mixed-batch hint alone cannot turn a carried zero into a priced attempt.
+        $offeredPrice = $this->pricedRows(DB::table('calculator_expiry_publication_rows'))
+            ->whereColumn('publication_id', 'member.publication_id');
+        $ids = DB::table('calculator_expiry_heads as head')
+            ->join('calculator_run_expirations as member', 'member.expiration', '=', 'head.expiration')
+            ->where('member.run_id', $run->id)->where('head.symbol', $run->symbol)
+            ->where('head.expiration', '>=', $exchangeDate)
+            ->where('head.current_generation', '<>', $run->generation)
+            ->where(fn ($q) => $q->where('head.current_generation', '>', $run->generation)
+                ->orWhereExists($offeredPrice))
+            ->orderBy('head.expiration')->lockForUpdate()->pluck('head.current_publication_id')->all();
 
         return $ids !== [] && $this->publicationsHavePrices($ids);
     }
@@ -1224,10 +1229,14 @@ final class CalculatorPublicationRepository
             ->whereIn('publication_id', array_filter($ids)));
     }
 
+    private function pricedRows(Builder $rows): Builder
+    {
+        return $rows->where(fn ($q) => $q->where('mid', '>', 0)->orWhere('bid', '>', 0)->orWhere('ask', '>', 0));
+    }
+
     private function rowsHavePrices(Builder $rows): bool
     {
-        return $rows->where(fn ($q) => $q->where('mid', '>', 0)->orWhere('bid', '>', 0)->orWhere('ask', '>', 0))
-            ->sharedLock()->value('id') !== null;
+        return $this->pricedRows($rows)->sharedLock()->value('id') !== null;
     }
 
     private function canAdvanceHead(object $head, int $generation, string $sourceAsOf, bool $priced, bool $catalog = false): bool

@@ -720,6 +720,22 @@ class CalculatorPublicationRepositoryTest extends TestCase
         $this->assertSame($prior['run']['id'], $this->publications->catalogHead('SPY')['current_run_id']);
     }
 
+    public function test_a_mixed_hint_cannot_publish_an_entirely_unpriced_retry_using_only_a_carried_price(): void
+    {
+        $at = $this->time('2026-08-16 14:00:00');
+        $prior = $this->completeOneExpiryCatalog('SPY', $at, 600);
+        $nextAt = $at->addMinutes(15);
+        $next = $this->catalogRun('SPY', ['2026-08-21', '2026-08-28'], $nextAt);
+        foreach (['2026-08-21', '2026-08-28'] as $date) {
+            $this->publications->stageAndPublishExpiry($next['id'], $date, 'snapshot', $nextAt, $nextAt,
+                [['type' => 'call', 'strike' => 600, 'mid' => 0]], $nextAt, catalogHasPrices: true);
+        }
+
+        $this->assertSame('option_prices_unavailable', $this->publications->completeCatalog($next['id'], $nextAt)['reason']);
+        $this->assertSame($prior['run']['id'], $this->publications->catalogHead('SPY')['current_run_id']);
+        $this->assertSame($prior['publication_id'], $this->publications->expiryHead('SPY', '2026-08-21')['current_publication_id']);
+    }
+
     public static function winningExpiryPrices(): iterable
     {
         yield 'unpriced winner' => [0.0, false];

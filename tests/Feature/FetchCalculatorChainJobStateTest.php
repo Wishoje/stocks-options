@@ -282,6 +282,61 @@ class FetchCalculatorChainJobStateTest extends TestCase
         $this->assertDatabaseCount('option_snapshots', 5);
     }
 
+    public function test_a_delayed_price_can_lose_to_the_prior_head_without_hiding_a_new_unpriced_expiry(): void
+    {
+        $this->enableChainReads();
+        $a = '2026-08-21';
+        $b = '2026-08-28';
+        $contract = static fn (string $expiry, string $time, ?float $price): array => [
+            'details' => ['expiration_date' => $expiry, 'contract_type' => 'call', 'strike_price' => 205],
+            'updated' => '2026-08-12T'.$time.':00Z',
+            'day' => $price === null ? [] : ['close' => $price],
+        ];
+        $this->fakeOptionResponses([
+            [$contract($a, '14:10', 2.25)],
+            [$contract($a, '14:05', 9.99), $contract($b, '14:20', null)],
+            [$contract($a, '14:06', 8.88), $contract($b, '14:19', null), $contract('2026-09-04', '14:18', null)],
+            [$contract($a, '14:30', null), $contract($b, '14:30', null)],
+        ]);
+        $repository = app(CalculatorPublicationRepository::class);
+        $refresh = function (int $minute): array {
+            $this->now = $this->now->setTime(10, $minute);
+            Carbon::setTestNow($this->now);
+            [$generation, $token] = $this->claim('ADBE', 'delayed-'.$minute);
+            (new FetchCalculatorChainJob('ADBE', null, $generation, $token))->handle();
+
+            return app(CalculatorPublicationRepository::class)->latestRunForSymbol('ADBE');
+        };
+        $refresh(25);
+        $prior = $repository->expiryHead('ADBE', $a);
+        $before = $this->getJson('/api/option-chain?symbol=ADBE')->assertOk()
+            ->assertJsonPath('source_asof', '2026-08-12T14:10:00+00:00')->json();
+
+        $mixed = $refresh(35);
+        $this->assertSame([null, null], array_column($mixed['expirations'], 'source_asof'));
+        $this->assertSame($prior, $repository->expiryHead('ADBE', $a));
+        $this->assertSame('complete', $mixed['run']['status'], $mixed['run']['failure_code'] ?? '');
+        $catalog = $repository->catalogHead('ADBE');
+        $this->assertSame($mixed['run']['id'], $catalog['current_run_id']);
+        $this->assertSame('2026-08-12 14:20:00', substr($catalog['max_source_asof'], 0, 19));
+        $this->getJson('/api/option-chain?symbol=ADBE')->assertOk()
+            ->assertJsonPath('status', 'ok')->assertJsonPath('publication.id', $before['publication']['id'])
+            ->assertJsonPath('source_asof', $before['source_asof'])->assertJsonPath('snapshot_at', $before['snapshot_at'])
+            ->assertJsonPath('health.option_price_status', 'stale')->assertJsonPath('chain.0.mid', 2.25);
+        $new = $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$b)->assertOk()
+            ->assertJsonPath('resolved_expiry', $b)->assertJsonPath('selected_chain_state', 'ready')
+            ->assertJsonPath('health.option_price_status', 'unavailable')->assertJsonPath('chain.0.mid', null)
+            ->assertJsonPath('source_asof', null)->assertJsonPath('health.price_refresh_due', false);
+        $this->assertSame([$a, $b], array_column($new->json('expirations'), 'value'));
+
+        $this->assertSame('superseded', $refresh(45)['run']['status']);
+        $this->assertSame($catalog, $repository->catalogHead('ADBE'));
+        $this->assertSame('failed', $refresh(55)['run']['status']);
+        $this->assertSame($catalog, $repository->catalogHead('ADBE'));
+        $this->assertSame($prior, $repository->expiryHead('ADBE', $a));
+        $this->assertDatabaseCount('option_snapshots', 1);
+    }
+
     public function test_unpriced_expiry_preserves_priced_heads_and_legacy_on_catalog_and_selected_refresh(): void
     {
         $empty = [

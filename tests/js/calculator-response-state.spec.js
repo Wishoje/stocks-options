@@ -208,6 +208,86 @@ describe('calculator API response states', () => {
         expect(axiosMock.post).toHaveBeenCalledTimes(2)
     })
 
+    it('updates retained contracts and decay at New York midnight without moving the price clock', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] })
+        vi.setSystemTime(new Date('2026-12-24T04:59:59Z'))
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        const before = {
+            ...pricedJanuary, as_of_exchange_date: '2026-12-23',
+            publication: { ...pricedJanuary.publication, source_asof: '2026-12-23T14:00:00Z' },
+            chain: [pricedJanuary.chain[0], { ...pricedJanuary.chain[1], mid: 3.4 }],
+        }
+        const after = {
+            ...januaryChain, as_of_exchange_date: '2026-12-24', snapshot_at: '2026-12-24T05:00:00Z',
+            expirations: [
+                { value: '2027-01-15', label: 'Jan 15', dte: 22 },
+                { ...januaryChain.expirations[0], dte: 29 },
+            ],
+            chain: januaryChain.chain.map((row) => ({ ...row, dte: 29 })),
+        }
+        axiosMock.get.mockResolvedValueOnce({ data: before })
+            .mockResolvedValueOnce(runResponse('completed')).mockResolvedValueOnce({ data: after })
+            .mockResolvedValueOnce(runResponse('completed')).mockResolvedValueOnce({ data: {
+                ...after, publication: { ...after.publication, id: 'recovered', generation: 505 },
+                chain: [{ ...after.chain[0], mid: 3.1 }],
+            } })
+        axiosMock.post.mockResolvedValue(startResponse())
+        wrapper = mount(Calculator)
+        await flushPromises()
+        await wrapper.get('.calculator-quote--put').trigger('click')
+        const selected = () => JSON.parse(wrapper.get('.calculator-contract-card pre').text())
+        const today = () => wrapper.get('[data-testid="calculator-time-decay-rows"] tr').findAll('td')
+        expect(selected()).toMatchObject({ type: 'put', dte: 30, premium: 3.4 })
+        expect(today()[0].text()).toBe('30')
+        const previousValue = today()[1].text()
+
+        vi.setSystemTime(new Date('2026-12-24T05:00:00Z'))
+        const refresh = wrapper.get('[data-testid="calculator-refresh"]')
+        await refresh.trigger('click')
+        await flushPromises()
+        expect(selected()).toMatchObject({ type: 'put', dte: 29, premium: 3.4 })
+        expect(wrapper.text()).toContain('DTE: 29 days')
+        expect(today()[0].text()).toBe('29')
+        expect(today()[1].text()).not.toBe(previousValue)
+        expect(wrapper.get('[data-testid="calculator-option-prices"]').text()).toContain('9:15')
+        const details = wrapper.get('[data-testid="calculator-exact-market-data"]')
+        details.element.open = true
+        await details.trigger('toggle')
+        const metadata = JSON.parse(wrapper.get('[data-testid="calculator-response-metadata"]').text())
+        expect(metadata).toMatchObject({
+            as_of_exchange_date: after.as_of_exchange_date, snapshot_at: before.snapshot_at, publication: before.publication,
+        })
+        await wrapper.get('.calculator-quote--call').trigger('click')
+        expect(selected()).toMatchObject({ type: 'call', dte: 29, premium: 2.2 })
+        await refresh.trigger('click')
+        await flushPromises()
+        expect(selected()).toMatchObject({ type: 'call', dte: 29, premium: 3.1 })
+        expect(wrapper.text()).not.toContain('Stale option prices')
+        expect(axiosMock.post).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+        ['missing date', [{ value: '2027-01-15', label: 'Jan 15', dte: 22 }], null],
+        ['missing count', [{ ...januaryChain.expirations[0], dte: null }], null],
+        ['expiration day', [{ ...januaryChain.expirations[0], dte: 0 }], 0],
+        ['partial refresh', [], null, { status: 'partial', chain: [] }],
+    ])('does not reuse cached days for a retained price with %s', async (_, expirations, expected, overrides) => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        axiosMock.get.mockResolvedValueOnce({ data: pricedJanuary })
+            .mockResolvedValueOnce(runResponse('completed'))
+            .mockResolvedValueOnce({ data: { ...januaryChain, expirations, ...overrides } })
+        axiosMock.post.mockResolvedValue(startResponse())
+        wrapper = mount(Calculator)
+        await flushPromises()
+        await wrapper.get('[data-testid="calculator-refresh"]').trigger('click')
+        await flushPromises()
+        expect(wrapper.get('.calculator-contract-card dl').text()).toContain(`DTE${expected ?? '—'}`)
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe('2.2')
+        expect(wrapper.findAll('[data-testid="calculator-time-decay-rows"] tr')).toHaveLength(0)
+        expect(wrapper.findAll('[data-testid="calculator-payoff-rows"] tr')).toHaveLength(51)
+        expect(axiosMock.post).toHaveBeenCalledTimes(1)
+    })
+
     it('keeps the newer cached selection on an older priced retry and avoids a second start', async () => {
         localStorage.setItem('calculator_last_symbol', 'ADBE')
         axiosMock.get

@@ -24,6 +24,7 @@ import {
   calculatorUnderlyingPrice,
   normalizeUnderlying,
   positiveCalculatorPrice,
+  serverDte,
 } from '@/Support/calculator-market-state.js'
 import { createCalculatorChartScheduler } from '@/Support/calculator-chart-scheduler.js'
 import {
@@ -192,6 +193,16 @@ const rememberCurrentChain = () => {
   })
 }
 
+// DTE belongs to the current exchange date, even when the prices are older.
+const retainedContracts = (contracts, currentExpirations) => {
+  const days = new Map()
+  return contracts.map((contract) => {
+    const expiry = contract.expiry
+    if (!days.has(expiry)) days.set(expiry, serverDte({ expiry }, currentExpirations))
+    return { ...contract, dte: days.get(expiry) }
+  })
+}
+
 const restoreKnownChain = () => {
   const known = lastKnownGood.get(requestKey())
   retainedPrices.value = Boolean(known)
@@ -204,7 +215,7 @@ const restoreKnownChain = () => {
     return false
   }
 
-  chainData.value = known.chain
+  chainData.value = retainedContracts(known.chain, expirations.value)
   underlyingQuote.value = known.underlying
   stockPrice.value = known.underlying.price
   snapshotAt.value = known.snapshotAt
@@ -831,6 +842,11 @@ const publishChain = (data) => {
 
   if (!publishable) {
     retainedPrices.value = hasPrices.value
+    if (retainedPrices.value) {
+      chainData.value = retainedContracts(chainData.value, responseExpirations)
+      const selected = contractIdentity(selectedOption.value)
+      if (selected) selectedOption.value = chainData.value.find((row) => contractIdentity(row) === selected) ?? null
+    }
     return false
   }
 
@@ -851,7 +867,7 @@ const publishChain = (data) => {
   retainedPrices.value = Boolean(retained)
   responseMetadata.value = chainMetadata(data, retained ? known : null)
   rawExpirations.value = responseExpirations
-  chainData.value = retained ? known.chain : incoming
+  chainData.value = retained ? retainedContracts(known.chain, responseExpirations) : incoming
   snapshotAt.value = retained ? known.snapshotAt : (data.snapshot_at || null)
 
   const nextUnderlying = normalizeUnderlying(data.underlying)
