@@ -168,6 +168,28 @@ class CalculatorChainApiTest extends TestCase
             ->assertJsonPath('health.option_price_status', 'available');
     }
 
+    public function test_a_later_success_for_a_sibling_does_not_mask_a_failed_default_expiry(): void
+    {
+        $at = CarbonImmutable::now('UTC');
+        $a = '2026-08-21';
+        $b = '2026-08-28';
+        $catalog = $this->publishCatalog('SPY', 'prior', [$a => 3.25, $b => 2.25]);
+        $failed = $this->publications->startSelectedExpiryRun('SPY', $a, ownerKey: 'failed', at: $at);
+        $this->publications->markExpiryFailed($failed['id'], $a, 'option_prices_unavailable', 'Missing prices', $at);
+        $success = $this->publications->startSelectedExpiryRun('SPY', $b, ownerKey: 'success', at: $at);
+        $this->publications->stageAndPublishExpiry($success['id'], $b, 'snapshot', $at, $at, $this->publicationRows(4.25), $at);
+
+        foreach (['' => $catalog['id'], '&expiry=2026-09-04' => $catalog['id'], '&expiry='.$a => $failed['id']] as $query => $requestRun) {
+            $this->getJson('/api/option-chain?symbol=SPY'.$query)->assertOk()
+                ->assertJsonPath('run_id', $requestRun)->assertJsonPath('resolved_expiry', $a)
+                ->assertJsonPath('health.option_price_status', 'stale')->assertJsonPath('publication.retained', true)
+                ->assertJsonPath('chain.0.mid', 3.25);
+        }
+        $this->getJson('/api/option-chain?symbol=SPY&expiry='.$b)->assertOk()
+            ->assertJsonPath('run_id', $success['id'])->assertJsonPath('health.option_price_status', 'available')
+            ->assertJsonPath('publication.retained', false)->assertJsonPath('chain.0.mid', 4.25);
+    }
+
     public function test_legacy_fallback_keeps_old_expirations_and_never_uses_snapshot_spot_as_price(): void
     {
         $this->insertLegacyContract('SPY', '2026-08-21', '2026-08-16 03:00:00', 100.0);

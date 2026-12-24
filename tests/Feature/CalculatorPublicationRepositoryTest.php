@@ -8,6 +8,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -714,9 +715,82 @@ class CalculatorPublicationRepositoryTest extends TestCase
         $next = $this->catalogRun('SPY', ['2026-08-28'], $at->addMinutes(15));
         $this->publications->stageAndPublishExpiry($next['id'], '2026-08-28', 'snapshot', $at, $at,
             [['type' => 'call', 'strike' => 600, 'mid' => 0, 'implied_volatility' => 0.35]], $at);
-        $this->assertFalse($this->publications->completeCatalog($next['id'])['advanced']);
+        $this->assertFalse($this->publications->completeCatalog($next['id'], $at->addMinutes(16))['advanced']);
         $this->assertSame('failed', $this->publications->run($next['id'])['status']);
         $this->assertSame($prior['run']['id'], $this->publications->catalogHead('SPY')['current_run_id']);
+    }
+
+    public static function winningExpiryPrices(): iterable
+    {
+        yield 'unpriced winner' => [0.0, false];
+        yield 'priced winner' => [3.1, true];
+    }
+
+    #[DataProvider('winningExpiryPrices')]
+    public function test_a_rejected_priced_candidate_cannot_substitute_for_the_winning_price(float $mid, bool $advances): void
+    {
+        $at = $this->time('2026-08-16 14:00:00');
+        $prior = $this->completeOneExpiryCatalog('SPY', $at, 600);
+        $a = '2026-08-28';
+        $b = '2026-09-04';
+        $next = $this->catalogRun('SPY', [$a, $b], $at->addMinutes(15));
+        $time = $at->addMinutes(16);
+        $selected = $this->publications->startSelectedExpiryRun('SPY', $a, ownerKey: 'winner', at: $time);
+        $zero = [['type' => 'call', 'strike' => 600, 'mid' => 0]];
+        $winner = $this->publications->stageAndPublishExpiry($selected['id'], $a, 'snapshot', $time, $time,
+            [['type' => 'call', 'strike' => 600, 'mid' => $mid]], $time);
+        $this->assertTrue($winner['head_advanced']);
+        $this->assertFalse($this->stage($next['id'], $a, $at->addMinutes(15), 601)['head_advanced']);
+        $this->publications->stageAndPublishExpiry($next['id'], $b, 'snapshot', $time, $time, $zero, $time, catalogHasPrices: true);
+
+        $completion = $this->publications->completeCatalog($next['id'], $time);
+        $this->assertSame($advances, $completion['advanced']);
+        $this->assertSame($advances ? null : 'option_prices_unavailable', $completion['reason']);
+        $this->assertSame($advances, $this->publications->completeCatalog($next['id'], $time->addMinute())['advanced']);
+        $this->assertSame($advances ? $next['id'] : $prior['run']['id'], $this->publications->catalogHead('SPY')['current_run_id']);
+        $this->assertSame($winner['publication_id'], $this->publications->expiryHead('SPY', $a)['current_publication_id']);
+    }
+
+    public static function priorMenuPrices(): iterable
+    {
+        foreach (['canonical', 'legacy', 'legacy without catalog'] as $source) {
+            yield $source.' still selectable' => [$source, '2026-08-22 03:59:59', false];
+            yield $source.' expired at completion' => [$source, '2026-08-22 04:00:00', true];
+        }
+    }
+
+    #[DataProvider('priorMenuPrices')]
+    public function test_only_prices_selectable_at_new_york_completion_protect_the_old_menu(
+        string $source,
+        string $completed,
+        bool $advances
+    ): void {
+        $at = $this->time('2026-08-21 14:00:00');
+        $expiry = '2026-08-21';
+        $zero = [['type' => 'call', 'strike' => 600, 'mid' => 0]];
+        if ($source === 'canonical') {
+            $this->completeOneExpiryCatalog('SPY', $at, 600);
+        } else {
+            if ($source === 'legacy') {
+                $old = $this->catalogRun('SPY', [$expiry], $at);
+                $this->publications->stageAndPublishExpiry($old['id'], $expiry, 'snapshot', $at, $at, $zero, $at);
+                $this->assertTrue($this->publications->completeCatalog($old['id'], $at)['advanced']);
+            }
+            DB::table('option_snapshots')->insert(['symbol' => 'SPY', 'expiry' => $expiry,
+                'ticker' => 'legacy', 'type' => 'call', 'strike' => 600, 'bid' => 0, 'ask' => 1.25,
+                'mid' => 0, 'fetched_at' => $at]);
+        }
+        $beforeMidnight = $this->time('2026-08-22 03:55:00');
+        $next = $this->catalogRun('SPY', ['2026-08-28'], $beforeMidnight);
+        $this->publications->stageAndPublishExpiry($next['id'], '2026-08-28', 'snapshot',
+            $beforeMidnight, $beforeMidnight, $zero, $beforeMidnight);
+        $result = $this->publications->completeCatalog($next['id'], $this->time($completed));
+        $this->assertSame($advances, $result['advanced']);
+        $this->assertSame($advances ? null : 'option_prices_unavailable', $result['reason']);
+        if ($advances) {
+            $catalog = $this->publications->authoritativeCatalog('SPY');
+            $this->assertSame(['2026-08-28'], array_column($catalog['expirations'], 'expiration'));
+        }
     }
 
     public function test_disjoint_unpriced_catalog_rechecks_selected_and_legacy_prices_before_advancing(): void
@@ -837,12 +911,64 @@ class CalculatorPublicationRepositoryTest extends TestCase
         }
     }
 
+    public static function incompleteCatalogStates(): iterable
+    {
+        yield ['failed'];
+        yield ['partial'];
+    }
+
+    #[DataProvider('incompleteCatalogStates')]
+    public function test_a_price_published_by_an_incomplete_catalog_still_protects_its_expiry_after_two_zeros(string $state): void
+    {
+        $at = $this->time('2026-08-16 14:00:00');
+        $expiry = '2026-08-28';
+        $prior = $this->catalogRun('SPY', [$expiry, '2026-09-04'], $at);
+        $this->assertTrue($this->stage($prior['id'], $expiry, $at, 600)['head_advanced']);
+        if ($state === 'failed') {
+            $this->publications->markExpiryFailed($prior['id'], '2026-09-04', 'missing', 'Missing sibling', $at);
+        }
+        $this->assertSame($state, $this->publications->completeCatalog($prior['id'], $at)['run']['status']);
+        foreach ([15, 30] as $minutes) {
+            $time = $at->addMinutes($minutes);
+            $run = $this->publications->startSelectedExpiryRun('SPY', $expiry, ownerKey: 'zero-'.$minutes, at: $time);
+            $zero = $this->stage($run['id'], $expiry, $time, 600);
+            $this->assertTrue($zero['head_advanced']);
+            // Pre-fix zero observations had non-null manifest clocks.
+            DB::table('calculator_expiry_publication_rows')->where('publication_id', $zero['publication_id'])
+                ->update(['bid' => 0, 'ask' => 0, 'mid' => 0]);
+        }
+        $head = $this->publications->expiryHead('SPY', $expiry);
+        $retry = $this->publications->startSelectedExpiryRun('SPY', $expiry, ownerKey: 'retry', at: $at->addMinutes(45));
+        $this->assertFalse($this->stage($retry['id'], $expiry, $at->subMinutes(5), 590)['head_advanced']);
+        $this->assertSame($head, $this->publications->expiryHead('SPY', $expiry));
+        $new = $this->publications->startSelectedExpiryRun('SPY', $expiry, ownerKey: 'valid', at: $at->addHour());
+        $this->assertTrue($this->stage($new['id'], $expiry, $at->addMinutes(5), 601)['head_advanced']);
+        $this->assertSame('2026-08-16 14:05:00', substr($this->publications->expiryHead('SPY', $expiry)['max_source_asof'], 0, 19));
+    }
+
+    public function test_an_incomplete_catalog_does_not_fence_the_catalog_clock_or_another_expiry(): void
+    {
+        $at = $this->time('2026-08-16 14:00:00');
+        $prior = $this->catalogRun('SPY', ['2026-08-28', '2026-09-04'], $at);
+        $this->assertTrue($this->stage($prior['id'], '2026-08-28', $at, 600)['head_advanced']);
+        foreach ([15, 30] as $minute) {
+            $zero = $this->completeOneExpiryCatalog('SPY', $at->addMinutes($minute), 600);
+            DB::table('calculator_expiry_publication_rows')->where('publication_id', $zero['publication_id'])
+                ->update(['bid' => 0, 'ask' => 0, 'mid' => 0]);
+        }
+        $source = $at->subMinutes(5);
+        $first = $this->catalogRun('SPY', ['2026-08-21'], $at->addMinutes(45), $source);
+        $this->assertTrue($this->stage($first['id'], '2026-08-21', $source, 601)['head_advanced']);
+        $this->assertTrue($this->publications->completeCatalog($first['id'], $at->addMinutes(46))['advanced']);
+    }
+
     public function test_unrelated_prices_and_rejected_candidates_do_not_block_a_first_delayed_price(): void
     {
         $at = $this->time('2026-08-16 14:00:00');
         $expiry = '2026-08-21';
         $this->completeOneExpiryCatalog('OTHER', $at, 600);
         $late = $this->catalogRun('SPY', [$expiry], $at, $at->addMinute());
+        $rejected = $this->publications->startSelectedExpiryRun('SPY', $expiry, ownerKey: 'pre-fix', at: $at);
         $zero = $this->catalogRun('SPY', [$expiry], $at->addMinutes(5));
         $observe = function (array $run, CarbonImmutable $time) use ($expiry): void {
             $this->publications->stageAndPublishExpiry($run['id'], $expiry, 'snapshot', $time, $time,
@@ -850,6 +976,10 @@ class CalculatorPublicationRepositoryTest extends TestCase
             $this->assertTrue($this->publications->completeCatalog($run['id'], $time)['advanced']);
         };
         $observe($zero, $at->addMinutes(5));
+        $this->assertFalse($this->stage($rejected['id'], $expiry, $at, 601)['head_advanced']);
+        $this->assertSame('superseded', $this->publications->run($rejected['id'])['status']);
+        // Older manifests kept a timestamp even when the selected run lost its only race.
+        DB::table('calculator_run_expirations')->where('run_id', $rejected['id'])->update(['source_asof' => $at]);
         $otherDate = $this->publications->startSelectedExpiryRun('SPY', '2026-08-28', ownerKey: 'unrelated');
         $this->stage($otherDate['id'], '2026-08-28', $at, 600);
         $this->assertFalse($this->stage($late['id'], $expiry, $at->addMinute(), 602)['head_advanced']);

@@ -82,6 +82,12 @@ const pricedJanuary = {
     chain: [{ ...januaryChain.chain[0], bid: 2, ask: 2.4 }, januaryChain.chain[1]],
 }
 
+const legacyJanuary = {
+    ...pricedJanuary,
+    snapshot_stats: { row_count: 2, priced_count: 1 },
+    publication: { state: 'ready', source: 'legacy', id: null, generation: null, source_asof: pricedJanuary.snapshot_at },
+}
+
 const coldResponse = {
     status: 'no_snapshot',
     underlying: {
@@ -223,6 +229,97 @@ describe('calculator API response states', () => {
         expect(wrapper.text()).toContain('Stale option prices')
         expect(axiosMock.post).toHaveBeenCalledTimes(1)
         expect(axiosMock.get).toHaveBeenCalledTimes(3)
+    })
+
+    it('accepts the first delayed canonical price after a legacy receipt and rejects older same-source prices', async () => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        const canonical = {
+            ...pricedJanuary,
+            snapshot_at: '2026-12-23T14:20:00Z',
+            publication: { ...pricedJanuary.publication, source_asof: '2026-12-23T14:05:00Z' },
+            chain: [{ ...pricedJanuary.chain[0], mid: 3.1 }],
+        }
+        const older = (response) => ({
+            ...response,
+            publication: { ...response.publication, source_asof: '2026-12-23T14:04:00Z' },
+            chain: [{ ...pricedJanuary.chain[0], mid: 9 }],
+        })
+        axiosMock.get.mockResolvedValueOnce({ data: legacyJanuary })
+        for (const data of [older(legacyJanuary), canonical, older(canonical)]) {
+            axiosMock.get.mockResolvedValueOnce(runResponse('completed')).mockResolvedValueOnce({ data })
+        }
+        axiosMock.post.mockResolvedValue(startResponse())
+        wrapper = mount(Calculator)
+        await flushPromises()
+        for (const [entry, stale] of [['2.2', true], ['3.1', false], ['3.1', true]]) {
+            await wrapper.get('[data-testid="calculator-refresh"]').trigger('click')
+            await flushPromises()
+            expect(wrapper.get('#calculator-entry-price').element.value).toBe(entry)
+            expect(wrapper.text().includes('Stale option prices')).toBe(stale)
+        }
+        expect(axiosMock.post).toHaveBeenCalledTimes(3)
+    })
+
+    it.each(['cold', 'warm'])('keeps the current sparse legacy menu and matching metadata on a %s read', async (cache) => {
+        localStorage.setItem('calculator_last_symbol', 'ADBE')
+        const expirations = [...legacyJanuary.expirations, {
+            value: '2027-01-29', label: 'Jan 29', dte: 37, readiness: 'ready',
+        }]
+        const latest = {
+            ...legacyJanuary, expirations, status: 'partial', catalog_state: 'stale',
+            catalog: { run_id: 'latest', expected_count: 2 }, run_id: 'new-run',
+            health: { option_price_status: 'stale', price_refresh_due: false, expirations_count: 2, row_count: 1 },
+            snapshot_stats: { row_count: 1, priced_count: 1 },
+            snapshot_at: '2026-12-23T14:30:00Z',
+            publication: { ...legacyJanuary.publication, retained: true, source_asof: '2026-12-23T14:30:00Z' },
+            chain: [{ ...legacyJanuary.chain[0], mid: 1.7 }],
+        }
+        const initial = cache === 'warm' ? {
+            ...legacyJanuary, status: 'partial', catalog_state: 'stale', catalog: { run_id: 'old' },
+            publication: { ...legacyJanuary.publication, retained: true },
+            health: { option_price_status: 'stale', price_refresh_due: false },
+            expirations: [...legacyJanuary.expirations, { value: '2027-01-15', label: 'Jan 15', dte: 23 }],
+        } : latest
+        axiosMock.get.mockResolvedValueOnce({ data: { ...initial, work_run: startResponse().data } })
+            .mockResolvedValueOnce(runResponse('completed')).mockResolvedValueOnce({ data: latest })
+        axiosMock.get.mockResolvedValueOnce({ data: {
+            ...pricedJanuary, expirations, resolved_expiry: '2027-01-29',
+            chain: [{ ...pricedJanuary.chain[0], expiry: '2027-01-29', contract_symbol: 'sibling', mid: 3.1 }],
+        } })
+        wrapper = mount(Calculator)
+        await flushPromises()
+        expect(wrapper.text()).toContain('Jan 29')
+        expect(wrapper.text()).not.toContain('Jan 15')
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe(cache === 'warm' ? '2.2' : '1.7')
+        expect(wrapper.get('[data-testid="calculator-option-prices"]').text()).toContain(cache === 'warm' ? '9:15' : '9:30')
+        const details = wrapper.get('[data-testid="calculator-exact-market-data"]')
+        details.element.open = true
+        await details.trigger('toggle')
+        const metadata = JSON.parse(wrapper.get('[data-testid="calculator-response-metadata"]').text())
+        expect(metadata.catalog).toEqual(latest.catalog)
+        expect(metadata.run_id).toBe(latest.run_id)
+        expect(metadata.snapshot_at).toBe(initial.snapshot_at)
+        expect(metadata.publication.source_asof).toBe(initial.publication.source_asof)
+        expect(metadata.snapshot_stats).toEqual(initial.snapshot_stats)
+        expect(metadata.health.row_count).toBe(initial.snapshot_stats.row_count)
+        expect(metadata.health.expirations_count).toBe(expirations.length)
+        expect(JSON.parse(wrapper.get('[data-testid="calculator-raw-expirations"]').text())).toEqual(expirations)
+        await wrapper.findAll('button').find((button) => button.text().includes('Jan 29')).trigger('click')
+        await flushPromises()
+        expect(axiosMock.get.mock.calls.at(-1)[1].params).toEqual({ symbol: 'ADBE', expiry: '2027-01-29' })
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe('3.1')
+        axiosMock.get.mockResolvedValueOnce({ data: {
+            ...januaryChain, underlying: { ...januaryChain.underlying, symbol: 'XYZ' },
+            chain: [{ ...januaryChain.chain[0], contract_symbol: 'XYZ-2027-01-22' }],
+            health: { option_price_status: 'unavailable', price_refresh_due: false },
+        } })
+        window.dispatchEvent(new CustomEvent('select-symbol', { detail: { symbol: 'XYZ' } }))
+        await flushPromises()
+        expect(wrapper.text()).not.toContain('Jan 29')
+        expect(wrapper.text()).toContain('Option prices unavailable')
+        expect(wrapper.get('#calculator-entry-price').element.value).toBe('')
+        expect(axiosMock.post).not.toHaveBeenCalled()
+        expect(axiosMock.get).toHaveBeenCalledTimes(5)
     })
 
     it('keeps a fresh selected publication when another expiry fails in the same run', async () => {

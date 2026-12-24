@@ -40,12 +40,9 @@ final class CalculatorChainReadService
         $catalog = $this->publications->authoritativeCatalog($symbol);
         $latestManifest = $this->publications->latestRunForSymbol($symbol);
         $latestCatalogManifest = $this->compatibleManifest($symbol, null, $latestManifest);
-        $relevantManifest = $this->relevantManifest(
-            $symbol,
-            $requestedExpiry,
-            $activeWorkRun?->id,
-            $latestManifest
-        );
+        $relevantManifest = $requestedExpiry === null && $activeWorkRun === null
+            ? $latestCatalogManifest
+            : $this->relevantManifest($symbol, $requestedExpiry, $activeWorkRun?->id, $latestManifest);
         $menuManifest = $latestCatalogManifest ?? $relevantManifest;
 
         $expirationRows = $catalog
@@ -61,8 +58,11 @@ final class CalculatorChainReadService
             : $this->legacySelection($symbol, $resolvedExpiry, $now, $underlying);
         $selection['health']['expirations_count'] = count($expirationRows);
         if ($selection['chain'] !== []) {
-            $candidate = $latestManifest && $this->scopeMatches($latestManifest['run'], $resolvedExpiry)
-                ? $latestManifest['run'] : ($relevantManifest['run'] ?? null);
+            // Run metadata describes the request. Price freshness follows the expiry served.
+            $selectionManifest = $requestedExpiry === $resolvedExpiry && $activeWorkRun === null
+                ? $relevantManifest
+                : $this->compatibleManifest($symbol, $resolvedExpiry, $latestManifest);
+            $candidate = $selectionManifest['run'] ?? null;
             $generation = (int) $selection['publication']['generation'];
             $catalogGeneration = (int) ($catalog['generation'] ?? 0);
             $unavailable = $selection['health']['priced_count'] === 0;

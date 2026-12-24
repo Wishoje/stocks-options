@@ -185,7 +185,6 @@ const rememberCurrentChain = () => {
 
   lastKnownGood.set(requestKey(), {
     chain: chainData.value,
-    expirations: expirations.value,
     underlying: underlyingQuote.value,
     snapshotAt: snapshotAt.value,
     responseMetadata: responseMetadata.value,
@@ -206,7 +205,6 @@ const restoreKnownChain = () => {
   }
 
   chainData.value = known.chain
-  expirations.value = known.expirations
   underlyingQuote.value = known.underlying
   stockPrice.value = known.underlying.price
   snapshotAt.value = known.snapshotAt
@@ -757,6 +755,27 @@ const publishableChainResponse = (data) => {
 const earlierGeneration = (next, known) => next?.generation != null && known?.generation != null
   && Number(next.generation) < Number(known.generation)
 
+// Legacy source_asof is a receipt time. Canonical prices can carry an earlier market time.
+const earlierSourceTime = (next, known) => next?.source === known?.source
+  && Date.parse(next?.source_asof) < Date.parse(known?.source_asof)
+
+const chainMetadata = (data, retained = null) => {
+  const metadata = Object.fromEntries(Object.entries(data).filter(([key]) => !['chain', 'expirations'].includes(key)))
+  if (!retained) return metadata
+
+  // The menu and run describe this response. Only the displayed prices come from the cache.
+  const cached = retained.responseMetadata
+  return {
+    ...metadata,
+    publication: cached.publication,
+    publication_generation: cached.publication_generation,
+    source_asof: cached.source_asof,
+    snapshot_at: retained.snapshotAt,
+    snapshot_stats: cached.snapshot_stats,
+    health: { ...metadata.health, ...cached.snapshot_stats, option_price_status: 'stale' },
+  }
+}
+
 const publishChain = (data) => {
   const status = String(data?.status ?? 'ok').toLowerCase()
   const responseChain = Array.isArray(data?.chain) ? data.chain : []
@@ -805,9 +824,7 @@ const publishChain = (data) => {
     stockPrice.value = underlyingQuote.value.price
     entryPrice.value = null
     entryAuto.value = true
-    responseMetadata.value = Object.fromEntries(Object.entries(data ?? {}).filter(([key]) => (
-      !['chain', 'expirations'].includes(key)
-    )))
+    responseMetadata.value = chainMetadata(data)
     rawExpirations.value = responseExpirations
     return false
   }
@@ -828,19 +845,14 @@ const publishChain = (data) => {
     lastKnownGood.delete(requestKey())
     known = null
   }
-  if (known && (!incoming.some((contract) => contract.premium !== null)
+  const retained = known && (!incoming.some((contract) => contract.premium !== null)
     || (status === 'partial' && data.publication?.source === 'legacy')
-    || older || Date.parse(data.publication?.source_asof) < Date.parse(previous?.source_asof))) {
-    restoreKnownChain()
-  } else {
-    retainedPrices.value = false
-    responseMetadata.value = Object.fromEntries(Object.entries(data ?? {}).filter(([key]) => (
-      !['chain', 'expirations'].includes(key)
-    )))
-    rawExpirations.value = responseExpirations
-    chainData.value = incoming
-    snapshotAt.value = data.snapshot_at || null
-  }
+    || older || earlierSourceTime(data.publication, previous))
+  retainedPrices.value = Boolean(retained)
+  responseMetadata.value = chainMetadata(data, retained ? known : null)
+  rawExpirations.value = responseExpirations
+  chainData.value = retained ? known.chain : incoming
+  snapshotAt.value = retained ? known.snapshotAt : (data.snapshot_at || null)
 
   const nextUnderlying = normalizeUnderlying(data.underlying)
   underlyingQuote.value = nextUnderlying
