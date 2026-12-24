@@ -4,6 +4,7 @@ namespace App\Support;
 
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -212,7 +213,7 @@ final class CalculatorPublicationRepository
      * Commit immutable rows and advance the expiry pointer in one transaction.
      *
      * @param  list<array{ticker?:string|null,type:string,strike:int|float|string,bid?:int|float|string|null,ask?:int|float|string|null,mid?:int|float|string|null,implied_volatility?:int|float|string|null}>  $rows
-     * @return array{publication_id:string,head_advanced:bool,idempotent:bool,run:array<string,mixed>}
+     * @return array{publication_id:?string,head_advanced:bool,idempotent:bool,run:array<string,mixed>}
      */
     public function stageAndPublishExpiry(
         string $runId,
@@ -221,7 +222,8 @@ final class CalculatorPublicationRepository
         DateTimeInterface $sourceAsOf,
         DateTimeInterface $snapshotAt,
         array $rows,
-        ?DateTimeInterface $at = null
+        ?DateTimeInterface $at = null,
+        bool $catalogHasPrices = false
     ): array {
         $expiration = $this->expiration($expiration);
         $source = $this->requiredText($chainSource, 64, 'Chain source');
@@ -240,6 +242,8 @@ final class CalculatorPublicationRepository
             $source,
             $sourceAsOfValue,
             $snapshotAtValue,
+            $at,
+            $catalogHasPrices,
             $createdAt,
             $normalizedRows,
             $contentHash
@@ -297,6 +301,23 @@ final class CalculatorPublicationRepository
                 throw new LogicException('A terminal calculator run cannot stage an expiration.');
             }
 
+            // A mixed catalog can prove membership without replacing a priced expiry. Keep the
+            // run's own immutable observation for replay and pruning, and leave the head alone.
+            $priced = $this->hasPrices($normalizedRows);
+            $isCatalog = $run->scope === self::SCOPE_CATALOG;
+            $retain = ! $priced && $this->retainUnpricedExpiry((string) $run->symbol, $expiration);
+            if ($retain && ! ($isCatalog && $catalogHasPrices)) {
+                return [
+                    'publication_id' => null,
+                    'head_advanced' => false,
+                    'idempotent' => false,
+                    'run' => $this->markExpiryFailed(
+                        $runId, $expiration, 'option_prices_unavailable',
+                        'No option prices were returned for this expiration. The previous snapshot was retained.', $at
+                    ),
+                ];
+            }
+
             $publicationId = (string) Str::uuid();
             DB::table('calculator_expiry_publications')->insert([
                 'id' => $publicationId,
@@ -319,19 +340,21 @@ final class CalculatorPublicationRepository
                 ));
             }
 
-            $headAdvanced = $this->advanceExpiryHead(
+            $headAdvanced = ! $retain && $this->advanceExpiryHead(
                 (string) $run->symbol,
                 $expiration,
                 $publicationId,
                 (int) $run->generation,
                 $sourceAsOfValue,
-                $createdAt
+                $createdAt,
+                $priced
             );
 
             DB::table('calculator_run_expirations')->where('id', $readiness->id)->update([
                 'readiness' => 'ready',
                 'publication_id' => $publicationId,
-                'source_asof' => $sourceAsOfValue,
+                // The immutable candidate keeps its own clock, even if it lost the head race.
+                'source_asof' => $priced && $headAdvanced ? $sourceAsOfValue : null,
                 'failure_code' => null,
                 'failure_reason' => null,
                 'ready_at' => $createdAt,
@@ -427,7 +450,7 @@ final class CalculatorPublicationRepository
     {
         $completedAt = $this->dateTime($at);
 
-        return DB::transaction(function () use ($runId, $completedAt): array {
+        return DB::transaction(function () use ($runId, $completedAt, $at): array {
             $run = $this->lockedRun($runId);
             $this->requireScope($run, self::SCOPE_CATALOG);
 
@@ -483,6 +506,20 @@ final class CalculatorPublicationRepository
 
                 return $this->completionRejected($runId, 'expirations_not_ready');
             }
+            $sourceAsOf = $this->dateTimeValue($run->catalog_source_asof);
+            $exchangeDate = CarbonImmutable::parse($completedAt, 'UTC')
+                ->setTimezone(ExchangeCalendarDte::TIMEZONE)->toDateString();
+            $priced = $expected > 0 && $this->publishedPrices()->where('publication.run_id', $runId)->exists();
+            // Writers that lost the catalog race must still finish as superseded.
+            if ($expected > 0 && ! $priced
+                && (! $head || $this->canAdvanceHead($head, (int) $run->generation, $sourceAsOf, $priced, catalog: true))
+                && $this->menuHasPrices($run, $head, $exchangeDate)
+                && ! $this->proposedMenuHasWinningPrice($run, $exchangeDate)) {
+                $this->markRunFailed($runId, 'option_prices_unavailable',
+                    'No option prices were published for the replacement catalog.', $at);
+
+                return $this->completionRejected($runId, 'option_prices_unavailable');
+            }
             if ($expected === 0) {
                 $currentCatalogNonempty = false;
                 if ($head) {
@@ -495,9 +532,6 @@ final class CalculatorPublicationRepository
                     $currentCatalogNonempty = (int) $currentExpected > 0;
                 }
 
-                $exchangeDate = CarbonImmutable::parse($completedAt, 'UTC')
-                    ->setTimezone('America/New_York')
-                    ->toDateString();
                 $publishedExpiryExists = ! $currentCatalogNonempty
                     && DB::table('calculator_expiry_heads')
                         ->where('symbol', $run->symbol)
@@ -543,13 +577,13 @@ final class CalculatorPublicationRepository
                 }
             }
 
-            $sourceAsOf = $this->dateTimeValue($run->catalog_source_asof);
             $advanced = $this->advanceCatalogHead(
                 (string) $run->symbol,
                 $runId,
                 (int) $run->generation,
                 $sourceAsOf,
                 $completedAt,
+                $priced,
                 $head
             );
             DB::table('calculator_publication_runs')->where('id', $runId)->update([
@@ -755,7 +789,7 @@ final class CalculatorPublicationRepository
      *
      * @return array<string, mixed>|null
      */
-    public function publishedExpiry(string $symbol, string $expiration, bool $includeRows = true): ?array
+    public function publishedExpiry(string $symbol, string $expiration, bool $includeRows = true, bool $preferPriced = false): ?array
     {
         $symbol = $this->symbol($symbol);
         $expiration = $this->expiration($expiration);
@@ -773,6 +807,25 @@ final class CalculatorPublicationRepository
             throw new RuntimeException('Calculator expiration head references a missing publication.');
         }
 
+        $headCreatedAt = $publication->created_at;
+        $rows = $includeRows ? $this->publicationRows((string) $publication->id) : null;
+        $retained = false;
+        // A pre-fix zero head may still point to a priced predecessor. Never undo an explicit rollback.
+        if ($preferPriced && $rows !== null && $head->previous_publication_id
+            && $head->previous_generation < $publication->generation && ! $this->hasPrices($rows)) {
+            $prior = DB::table('calculator_expiry_publications as publication')
+                ->join('calculator_expiry_publication_rows as row', 'row.publication_id', '=', 'publication.id')
+                ->where('publication.id', $head->previous_publication_id)
+                ->where('publication.symbol', $symbol)->where('publication.expiration', $expiration)
+                ->where(fn ($query) => $query->where('mid', '>', 0)->orWhere('bid', '>', 0)->orWhere('ask', '>', 0))
+                ->first('publication.*');
+            if ($prior) {
+                $publication = $prior;
+                $rows = $this->publicationRows((string) $prior->id);
+                $retained = true;
+            }
+        }
+
         return [
             'symbol' => $symbol,
             'expiration' => $expiration,
@@ -785,12 +838,14 @@ final class CalculatorPublicationRepository
             'snapshot_at' => $publication->snapshot_at,
             'row_count' => (int) $publication->row_count,
             'content_hash' => $publication->content_hash,
-            'previous_publication_id' => $head->previous_publication_id,
-            'previous_generation' => $head->previous_generation === null
+            'retained' => $retained,
+            'head_created_at' => $headCreatedAt,
+            'previous_publication_id' => $retained ? null : $head->previous_publication_id,
+            'previous_generation' => $retained || $head->previous_generation === null
                 ? null
                 : (int) $head->previous_generation,
             'max_generation' => (int) $head->max_generation,
-            'rows' => $includeRows ? $this->publicationRows((string) $publication->id) : null,
+            'rows' => $rows,
         ];
     }
 
@@ -1085,13 +1140,171 @@ final class CalculatorPublicationRepository
         }, 3);
     }
 
+    private function hasPrices(array $rows): bool
+    {
+        foreach ($rows as $row) {
+            if ($row['mid'] > 0 || $row['bid'] > 0 || $row['ask'] > 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Only unpriced candidates need a lookup. Serialize it with publication and rollback of this expiry. */
+    private function retainUnpricedExpiry(string $symbol, string $expiration): bool
+    {
+        $head = DB::table('calculator_expiry_heads')
+            ->where('symbol', $symbol)->where('expiration', $expiration)
+            ->lockForUpdate()->first();
+        if ($head) {
+            return $this->publicationsHavePrices([
+                $head->current_publication_id, $head->previous_publication_id,
+            ]);
+        }
+
+        return $this->rowsHavePrices(DB::table('option_snapshots')->where('symbol', $symbol)->where('expiry', $expiration));
+    }
+
+    // A replacement can omit every date in the current menu. Recheck its independent
+    // expiry heads under lock, including selected updates committed after staging.
+    private function menuHasPrices(object $run, ?object $head, string $exchangeDate): bool
+    {
+        $heads = DB::table('calculator_expiry_heads')->where('symbol', $run->symbol)
+            ->where('expiration', '>=', $exchangeDate);
+        $legacy = DB::table('option_snapshots')->where('symbol', $run->symbol)
+            ->where('expiry', '>=', $exchangeDate);
+        if ($head) {
+            $dates = DB::table('calculator_run_expirations')->where('run_id', $head->current_run_id)
+                ->select('expiration');
+            $heads->whereIn('expiration', $dates);
+            $legacy->whereIn('expiry', $dates);
+        }
+        // The current run's rows were already checked once at completion.
+        $ids = $heads->orderBy('expiration')->lockForUpdate()
+            ->get(['current_generation', 'current_publication_id', 'previous_publication_id'])
+            ->flatMap(fn ($row) => [
+                (int) $row->current_generation === (int) $run->generation ? null : $row->current_publication_id,
+                $row->previous_publication_id,
+            ])->filter()->all();
+
+        return ($ids !== [] && $this->publicationsHavePrices($ids)) || $this->rowsHavePrices($legacy);
+    }
+
+    // A concurrent winner or an existing head that beat a delayed quote can
+    // price the menu. Neither supplies a new source time for this catalog.
+    private function proposedMenuHasWinningPrice(object $run, string $exchangeDate): bool
+    {
+        // A mixed-batch hint alone cannot turn a carried zero into a priced attempt.
+        $offeredPrice = $this->pricedRows(DB::table('calculator_expiry_publication_rows'))
+            ->whereColumn('publication_id', 'member.publication_id');
+        $ids = DB::table('calculator_expiry_heads as head')
+            ->join('calculator_run_expirations as member', 'member.expiration', '=', 'head.expiration')
+            ->where('member.run_id', $run->id)->where('head.symbol', $run->symbol)
+            ->where('head.expiration', '>=', $exchangeDate)
+            ->where('head.current_generation', '<>', $run->generation)
+            ->where(fn ($q) => $q->where('head.current_generation', '>', $run->generation)
+                ->orWhereExists($offeredPrice))
+            ->orderBy('head.expiration')->lockForUpdate()->pluck('head.current_publication_id')->all();
+
+        return $ids !== [] && $this->publicationsHavePrices($ids);
+    }
+
+    // A catalog can contain a candidate that lost its individual expiry race.
+    // The manifest excludes those candidates. Positive rows are still required for older writers.
+    private function publishedPrices(): Builder
+    {
+        return DB::table('calculator_expiry_publications as publication')
+            ->join('calculator_expiry_publication_rows as quote', 'quote.publication_id', '=', 'publication.id')
+            ->where(fn ($q) => $q->where('quote.mid', '>', 0)->orWhere('quote.bid', '>', 0)->orWhere('quote.ask', '>', 0))
+            ->join('calculator_run_expirations as member', 'member.publication_id', '=', 'publication.id')
+            ->whereColumn('member.run_id', 'publication.run_id')
+            ->whereColumn('member.expiration', 'publication.expiration')
+            ->where('member.readiness', 'ready')->whereNotNull('member.source_asof');
+    }
+
+    private function publicationsHavePrices(array $ids): bool
+    {
+        return $this->rowsHavePrices(DB::table('calculator_expiry_publication_rows')
+            ->whereIn('publication_id', array_filter($ids)));
+    }
+
+    private function pricedRows(Builder $rows): Builder
+    {
+        return $rows->where(fn ($q) => $q->where('mid', '>', 0)->orWhere('bid', '>', 0)->orWhere('ask', '>', 0));
+    }
+
+    private function rowsHavePrices(Builder $rows): bool
+    {
+        return $this->pricedRows($rows)->sharedLock()->value('id') !== null;
+    }
+
+    private function canAdvanceHead(object $head, int $generation, string $sourceAsOf, bool $priced, bool $catalog = false): bool
+    {
+        return $generation > (int) $head->max_generation
+            && ($this->compareDateTime($sourceAsOf, $head->max_source_asof) >= 0
+                || ($priced && $this->canReplaceUnpricedClock($head, $sourceAsOf, $catalog)));
+    }
+
+    // The non-null head clock of an unpriced observation can be its receipt time. Only a
+    // newer generation with an actual price can correct that clock. Never relax a rollback.
+    private function canReplaceUnpricedClock(object $head, string $sourceAsOf, bool $catalog = false): bool
+    {
+        if ((int) $head->current_generation !== (int) $head->max_generation) {
+            return false;
+        }
+
+        $protectPrevious = $head->previous_source_asof !== null
+            && $this->compareDateTime($sourceAsOf, $head->previous_source_asof) < 0;
+        if ($catalog) {
+            $runs = [$head->current_run_id, $protectPrevious ? $head->previous_run_id : null];
+            if (! DB::table('calculator_expiry_publications')->where('run_id', $head->current_run_id)->exists()
+                || $this->publishedPrices()->whereIn('publication.run_id', array_filter($runs))
+                    ->sharedLock()->value('publication.id') !== null) {
+                return false;
+            }
+        } elseif ($this->publicationsHavePrices([
+            $head->current_publication_id, $protectPrevious ? $head->previous_publication_id : null,
+        ])) {
+            return false;
+        }
+        if (! $protectPrevious || (int) $head->previous_generation <= 1) {
+            return true;
+        }
+
+        // Two pre-fix zero observations can hide a real price behind both pointers.
+        // Search only the retained generations and source interval that could veto this correction.
+        $prior = $this->publishedPrices()
+            ->join('calculator_publication_runs as owner', 'owner.id', '=', 'publication.run_id')
+            ->where('owner.symbol', $head->symbol)
+            ->where('owner.generation', '<', $head->previous_generation);
+        if ($catalog) {
+            $prior->where('owner.scope', self::SCOPE_CATALOG)->where('owner.status', 'complete')
+                ->where('owner.catalog_source_asof', '>', $sourceAsOf)
+                ->where('owner.catalog_source_asof', '<=', $head->previous_source_asof);
+        } else {
+            // A catalog can publish this expiry before a sibling fails. Selected runs
+            // finish in the same transaction as their one expiry and must have won.
+            $prior->where(fn ($q) => $q->where('owner.scope', self::SCOPE_CATALOG)
+                ->orWhere(fn ($selected) => $selected->where('owner.scope', self::SCOPE_SELECTED_EXPIRY)
+                    ->where('owner.status', 'complete')->whereColumn('owner.requested_expiry', 'publication.expiration')))
+                ->where('publication.symbol', $head->symbol)->where('publication.expiration', $head->expiration)
+                ->where('publication.generation', '<', $head->previous_generation)
+                ->where('publication.source_asof', '>', $sourceAsOf)
+                ->where('publication.source_asof', '<=', $head->previous_source_asof);
+        }
+
+        return $prior->sharedLock()->value('publication.id') === null;
+    }
+
     private function advanceExpiryHead(
         string $symbol,
         string $expiration,
         string $publicationId,
         int $generation,
         string $sourceAsOf,
-        string $at
+        string $at,
+        bool $priced
     ): bool {
         $head = DB::table('calculator_expiry_heads')
             ->where('symbol', $symbol)
@@ -1127,10 +1340,7 @@ final class CalculatorPublicationRepository
         if ((string) $head->current_publication_id === $publicationId) {
             return true;
         }
-        if (
-            $generation <= (int) $head->max_generation
-            || $this->compareDateTime($sourceAsOf, $head->max_source_asof) < 0
-        ) {
+        if (! $this->canAdvanceHead($head, $generation, $sourceAsOf, $priced)) {
             return false;
         }
 
@@ -1155,7 +1365,8 @@ final class CalculatorPublicationRepository
         int $generation,
         string $sourceAsOf,
         string $at,
-        ?object $head = null
+        bool $priced,
+        ?object $head
     ): bool {
         $head ??= DB::table('calculator_catalog_heads')->where('symbol', $symbol)->lockForUpdate()->first();
         if (! $head) {
@@ -1181,10 +1392,7 @@ final class CalculatorPublicationRepository
         if ((string) $head->current_run_id === $runId) {
             return true;
         }
-        if (
-            $generation <= (int) $head->max_generation
-            || $this->compareDateTime($sourceAsOf, $head->max_source_asof) < 0
-        ) {
+        if (! $this->canAdvanceHead($head, $generation, $sourceAsOf, $priced, catalog: true)) {
             return false;
         }
 

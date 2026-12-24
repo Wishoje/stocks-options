@@ -48,6 +48,148 @@ class CalculatorChainApiTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_zero_only_january_chain_is_unavailable_but_selectable_and_get_never_starts_work(): void
+    {
+        Bus::fake();
+        $at = CarbonImmutable::parse('2026-12-23 14:39:40', 'UTC');
+        $expiry = '2027-01-22';
+        $run = $this->publications->startCatalogRun('ADBE', ownerKey: 'old-zero', at: $at);
+        $this->publications->freezeCatalog($run['id'], [$expiry], 'snapshot', $at, true, at: $at);
+        $rows = [];
+        foreach (range(130, 325, 5) as $strike) {
+            foreach (['call', 'put'] as $type) {
+                $rows[] = [
+                    'type' => $type, 'strike' => $strike, 'mid' => 0, 'bid' => 0, 'ask' => 0,
+                    'implied_volatility' => count($rows) < 69 ? 0.25 : null,
+                ];
+            }
+        }
+        $this->publications->stageAndPublishExpiry($run['id'], $expiry, 'snapshot', $at, $at, $rows, $at);
+        $this->publications->completeCatalog($run['id'], $at);
+        $head = $this->publications->expiryHead('ADBE', $expiry);
+        foreach ([9 => false, 10 => true, 125 => true] as $minutes => $due) {
+            CarbonImmutable::setTestNow($at->addMinutes($minutes));
+            $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$expiry)
+                ->assertOk()
+                ->assertJsonPath('catalog_state', 'complete')
+                ->assertJsonPath('status', 'ok')
+                ->assertJsonPath('publication.retained', false)
+                ->assertJsonPath('source_asof', null)
+                ->assertJsonPath('health.option_price_status', 'unavailable')
+                ->assertJsonPath('health.priced_count', 0)
+                ->assertJsonPath('health.price_refresh_due', $due)
+                ->assertJsonPath('chain.0.mid', null)
+                ->assertJsonPath('chain.0.bid', null)
+                ->assertJsonPath('chain.0.ask', null)
+                ->assertJsonPath('chain.0.iv', 0.25)
+                ->assertJsonCount(80, 'chain');
+        }
+        foreach ([$at->addHours(8), $at->addDays(3)] as $closed) {
+            CarbonImmutable::setTestNow($closed);
+            $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$expiry)
+                ->assertOk()->assertJsonPath('health.option_price_status', 'unavailable')
+                ->assertJsonPath('health.price_refresh_due', false);
+        }
+        $this->assertSame($head, $this->publications->expiryHead('ADBE', $expiry));
+        $this->assertDatabaseCount('calculator_publication_runs', 1);
+        $this->assertDatabaseCount('work_run_slots', 0);
+        Bus::assertNothingDispatched();
+    }
+
+    public function test_a_preexisting_zero_head_can_show_its_previous_priced_publication_as_stale_without_rollback(): void
+    {
+        $expiry = '2027-01-22';
+        $at = CarbonImmutable::parse('2026-12-23 14:30:00', 'UTC');
+        CarbonImmutable::setTestNow($at);
+        $first = $this->publishCatalog('ADBE', 'prior', [$expiry => 2.25]);
+        CarbonImmutable::setTestNow($at->addMinutes(10));
+        $this->publishCatalog('ADBE', 'old-zero', [$expiry => 3.25]);
+        $head = $this->publications->expiryHead('ADBE', $expiry);
+        // Reproduce a historical overwrite made by the old writer.
+        DB::table('calculator_expiry_publication_rows')->where('publication_id', $head['current_publication_id'])
+            ->update(['mid' => 0, 'bid' => 0, 'ask' => 0]);
+        CarbonImmutable::setTestNow($at->addHours(2));
+        $this->getJson('/api/option-chain?symbol=ADBE')
+            ->assertOk()
+            ->assertJsonPath('publication.id', $head['previous_publication_id'])
+            ->assertJsonPath('publication.run_id', $first['id'])
+            ->assertJsonPath('snapshot_at', $at->toIso8601String())
+            ->assertJsonPath('chain.0.mid', 2.25)
+            ->assertJsonPath('health.option_price_status', 'stale')
+            ->assertJsonPath('health.price_refresh_due', true);
+        $this->assertSame($head, $this->publications->expiryHead('ADBE', $expiry));
+
+        // A subsequent complete mixed catalog already attempted recovery for this member.
+        $now = CarbonImmutable::now('UTC');
+        $sibling = '2027-01-29';
+        $mixed = $this->publications->startCatalogRun('ADBE', ownerKey: 'mixed-after-zero', at: $now);
+        $this->publications->freezeCatalog($mixed['id'], [$expiry, $sibling], 'snapshot', $now, true, at: $now);
+        foreach ([$expiry => 0, $sibling => 1.5] as $date => $mid) {
+            $this->publications->stageAndPublishExpiry($mixed['id'], $date, 'snapshot', $now, $now,
+                [['type' => 'call', 'strike' => 205, 'mid' => $mid]], $now, catalogHasPrices: true);
+        }
+        $this->assertTrue($this->publications->completeCatalog($mixed['id'], $now)['advanced']);
+        $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$expiry)
+            ->assertOk()->assertJsonPath('status', 'ok')->assertJsonPath('chain.0.mid', 2.25)
+            ->assertJsonPath('publication.id', $head['previous_publication_id'])
+            ->assertJsonPath('health.option_price_status', 'stale')->assertJsonPath('health.price_refresh_due', false);
+        $this->assertSame($head, $this->publications->expiryHead('ADBE', $expiry));
+    }
+
+    public function test_age_alone_does_not_imply_retention_or_require_a_browser_prime(): void
+    {
+        $at = CarbonImmutable::parse('2026-12-23 14:39:40', 'UTC');
+        CarbonImmutable::setTestNow($at);
+        $this->publishCatalog('ADBE', 'priced', ['2027-01-22' => 2.25]);
+        foreach ([$at->addMinutes(10), $at->addHours(8), $at->addDays(3)] as $when) {
+            CarbonImmutable::setTestNow($when);
+            $this->getJson('/api/option-chain?symbol=ADBE&expiry=2027-01-22')
+                ->assertOk()->assertJsonPath('health.option_price_status', 'available')
+                ->assertJsonPath('publication.retained', false)->assertJsonPath('health.price_refresh_due', false)
+                ->assertJsonPath('snapshot_at', $at->toIso8601String());
+        }
+    }
+
+    public function test_failed_selected_price_refresh_labels_the_retained_expiry_even_while_recent(): void
+    {
+        $at = CarbonImmutable::now('UTC');
+        $expiry = '2026-08-21';
+        $this->publishCatalog('SPY', 'prior', [$expiry => 3.25, '2026-08-28' => 2.25]);
+        $run = $this->publications->startSelectedExpiryRun('SPY', $expiry, ownerKey: 'failed');
+        $this->publications->markExpiryFailed($run['id'], $expiry, 'option_prices_unavailable', 'Missing prices', $at);
+        foreach (['', '&expiry='.$expiry] as $scope) {
+            $this->getJson('/api/option-chain?symbol=SPY'.$scope)
+                ->assertOk()
+                ->assertJsonPath('health.option_price_status', 'stale')
+                ->assertJsonPath('health.price_refresh_due', false)
+                ->assertJsonPath('chain.0.mid', 3.25);
+        }
+        $this->getJson('/api/option-chain?symbol=SPY&expiry=2026-08-28')
+            ->assertJsonPath('health.option_price_status', 'available');
+    }
+
+    public function test_a_later_success_for_a_sibling_does_not_mask_a_failed_default_expiry(): void
+    {
+        $at = CarbonImmutable::now('UTC');
+        $a = '2026-08-21';
+        $b = '2026-08-28';
+        $catalog = $this->publishCatalog('SPY', 'prior', [$a => 3.25, $b => 2.25]);
+        $failed = $this->publications->startSelectedExpiryRun('SPY', $a, ownerKey: 'failed', at: $at);
+        $this->publications->markExpiryFailed($failed['id'], $a, 'option_prices_unavailable', 'Missing prices', $at);
+        $success = $this->publications->startSelectedExpiryRun('SPY', $b, ownerKey: 'success', at: $at);
+        $this->publications->stageAndPublishExpiry($success['id'], $b, 'snapshot', $at, $at, $this->publicationRows(4.25), $at);
+
+        foreach (['' => $catalog['id'], '&expiry=2026-09-04' => $catalog['id'], '&expiry='.$a => $failed['id']] as $query => $requestRun) {
+            $this->getJson('/api/option-chain?symbol=SPY'.$query)->assertOk()
+                ->assertJsonPath('run_id', $requestRun)->assertJsonPath('resolved_expiry', $a)
+                ->assertJsonPath('health.option_price_status', 'stale')->assertJsonPath('publication.retained', true)
+                ->assertJsonPath('chain.0.mid', 3.25);
+        }
+        $this->getJson('/api/option-chain?symbol=SPY&expiry='.$b)->assertOk()
+            ->assertJsonPath('run_id', $success['id'])->assertJsonPath('health.option_price_status', 'available')
+            ->assertJsonPath('publication.retained', false)->assertJsonPath('chain.0.mid', 4.25);
+    }
+
     public function test_legacy_fallback_keeps_old_expirations_and_never_uses_snapshot_spot_as_price(): void
     {
         $this->insertLegacyContract('SPY', '2026-08-21', '2026-08-16 03:00:00', 100.0);
@@ -79,6 +221,22 @@ class CalculatorChainApiTest extends TestCase
             collect($response->json('expirations'))->pluck('value')->all()
         );
 
+    }
+
+    public function test_legacy_selection_prefers_priced_rows_to_a_newer_zero_cohort(): void
+    {
+        $this->insertLegacyContract('ADBE', '2027-01-22', '2026-08-16 03:25:00', null);
+        $this->insertLegacyContract('ADBE', '2027-01-22', '2026-08-16 03:29:00', null);
+        DB::table('option_snapshots')->where('fetched_at', '2026-08-16 03:29:00')
+            ->update(['bid' => 0, 'ask' => 0, 'mid' => 0]);
+
+        $this->getJson('/api/option-chain?symbol=ADBE&expiry=2027-01-22')
+            ->assertOk()
+            ->assertJsonPath('publication.source', 'legacy')
+            ->assertJsonPath('publication.retained', true)
+            ->assertJsonPath('health.option_price_status', 'stale')
+            ->assertJsonPath('health.priced_count', 1)
+            ->assertJsonPath('chain.0.mid', 5);
     }
 
     public function test_real_timestamped_one_hundred_dollar_quote_is_distinct_from_unavailable(): void

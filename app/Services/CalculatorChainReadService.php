@@ -2,9 +2,12 @@
 
 namespace App\Services;
 
+use App\Support\CalculatorExecutionFreshness;
+use App\Support\CalculatorOptionPrice;
 use App\Support\CalculatorPublicationRepository;
 use App\Support\CalculatorUnderlyingResolver;
 use App\Support\ExchangeCalendarDte;
+use App\Support\Market;
 use App\Support\Symbols;
 use App\Support\WorkRunCoordinator;
 use Carbon\CarbonImmutable;
@@ -37,12 +40,9 @@ final class CalculatorChainReadService
         $catalog = $this->publications->authoritativeCatalog($symbol);
         $latestManifest = $this->publications->latestRunForSymbol($symbol);
         $latestCatalogManifest = $this->compatibleManifest($symbol, null, $latestManifest);
-        $relevantManifest = $this->relevantManifest(
-            $symbol,
-            $requestedExpiry,
-            $activeWorkRun?->id,
-            $latestManifest
-        );
+        $relevantManifest = $requestedExpiry === null && $activeWorkRun === null
+            ? $latestCatalogManifest
+            : $this->relevantManifest($symbol, $requestedExpiry, $activeWorkRun?->id, $latestManifest);
         $menuManifest = $latestCatalogManifest ?? $relevantManifest;
 
         $expirationRows = $catalog
@@ -51,12 +51,45 @@ final class CalculatorChainReadService
         $resolvedExpiry = $this->resolveExpiry($requestedExpiry, $expirationRows);
         $publication = $resolvedExpiry === null
             ? null
-            : $this->publications->publishedExpiry($symbol, $resolvedExpiry);
+            : $this->publications->publishedExpiry($symbol, $resolvedExpiry, preferPriced: true);
 
         $selection = $publication
             ? $this->canonicalSelection($symbol, $publication, $resolvedExpiry, $now, $underlying)
             : $this->legacySelection($symbol, $resolvedExpiry, $now, $underlying);
         $selection['health']['expirations_count'] = count($expirationRows);
+        if ($selection['chain'] !== []) {
+            // Run metadata describes the request. Price freshness follows the expiry served.
+            $selectionManifest = $requestedExpiry === $resolvedExpiry && $activeWorkRun === null
+                ? $relevantManifest
+                : $this->compatibleManifest($symbol, $resolvedExpiry, $latestManifest);
+            $candidate = $selectionManifest['run'] ?? null;
+            $generation = (int) $selection['publication']['generation'];
+            $catalogGeneration = (int) ($catalog['generation'] ?? 0);
+            $unavailable = $selection['health']['priced_count'] === 0;
+            $pricedPredecessor = $selection['publication']['retained'];
+            // A complete catalog may include a newer observation than the expiry it serves.
+            // Independently published siblings at or above that generation are still current.
+            $retained = ! $unavailable && ($pricedPredecessor
+                || $catalogGeneration > $generation
+                || ((int) ($candidate['generation'] ?? 0) > $generation
+                    && in_array($candidate['status'], ['failed', 'capped', 'superseded'], true)));
+            $selection['publication']['retained'] = $retained;
+            if ($unavailable) {
+                $selection['publication']['source_asof'] = null;
+            }
+            $selection['health']['option_price_status'] = match (true) {
+                $unavailable => 'unavailable',
+                $retained => 'stale',
+                default => 'available',
+            };
+            // An older zero head may serve its priced predecessor. A mixed catalog that
+            // already retried that head counts for reuse, never for the displayed price time.
+            $observedAt = $catalogGeneration > (int) ($publication['max_generation'] ?? 0)
+                ? $catalog['completed_at'] : ($publication['head_created_at'] ?? $selection['snapshot_at']);
+            $selection['health']['price_refresh_due'] = ($unavailable || $pricedPredecessor)
+                && Market::isRthOpen($now)
+                && CarbonImmutable::parse($observedAt, 'UTC')->lessThanOrEqualTo(CalculatorExecutionFreshness::cutoff($now));
+        }
         $run = $this->runMetadata($relevantManifest);
         $catalogMetadata = $this->catalogMetadata(
             $catalog,
@@ -200,7 +233,8 @@ final class CalculatorChainReadService
                     'publication_generation' => $this->nullableInt($row['publication_generation']),
                     'publication_run_id' => $row['publication_run_id'],
                     'source' => $row['chain_source'],
-                    'source_asof' => $this->iso($row['publication_source_asof']),
+                    'source_asof' => $this->iso($row['publication_id'] === $row['catalog_run_publication_id']
+                        ? $row['catalog_run_source_asof'] : $row['publication_source_asof']),
                     'snapshot_at' => $this->iso($row['snapshot_at']),
                     'row_count' => $this->nullableInt($row['row_count']),
                     'catalog_source' => $row['catalog_source'],
@@ -334,6 +368,7 @@ final class CalculatorChainReadService
             'publication' => [
                 'state' => 'ready',
                 'source' => 'canonical',
+                'retained' => $publication['retained'],
                 'id' => $publication['publication_id'],
                 'run_id' => $publication['run_id'],
                 'generation' => (int) $publication['generation'],
@@ -363,8 +398,9 @@ final class CalculatorChainReadService
 
         $groups = DB::table('option_snapshots')
             ->where('symbol', $symbol)
-            ->whereDate('expiry', $expiration)
+            ->where('expiry', $expiration)
             ->selectRaw('fetched_at, COUNT(*) AS row_count, MIN(strike) AS min_strike, MAX(strike) AS max_strike')
+            ->selectRaw('MAX(CASE WHEN mid > 0 OR bid > 0 OR ask > 0 THEN 1 ELSE 0 END) AS priced')
             ->groupBy('fetched_at')
             ->orderByDesc('fetched_at')
             ->get();
@@ -372,6 +408,11 @@ final class CalculatorChainReadService
             return $empty;
         }
 
+        $latest = $groups->first()->fetched_at;
+        $priced = $groups->where('priced', 1);
+        if ($priced->isNotEmpty()) {
+            $groups = $priced;
+        }
         $spot = $underlying['price'];
         $best = $groups->first(function (object $group) use ($spot): bool {
             return $spot !== null
@@ -382,7 +423,7 @@ final class CalculatorChainReadService
         $snapshotAt = (string) $best->fetched_at;
         $rows = DB::table('option_snapshots')
             ->where('symbol', $symbol)
-            ->whereDate('expiry', $expiration)
+            ->where('expiry', $expiration)
             ->where('fetched_at', $snapshotAt)
             ->orderBy('strike')
             ->orderBy('type')
@@ -407,6 +448,7 @@ final class CalculatorChainReadService
             'publication' => [
                 'state' => 'ready',
                 'source' => 'legacy',
+                'retained' => $best->fetched_at !== $latest,
                 'id' => null,
                 'run_id' => null,
                 'generation' => null,
@@ -422,7 +464,7 @@ final class CalculatorChainReadService
     /** @param array<string, mixed> $underlying */
     private function emptySelection(array $underlying): array
     {
-        $stats = ['row_count' => 0, 'min_strike' => null, 'max_strike' => null];
+        $stats = ['row_count' => 0, 'priced_count' => 0, 'min_strike' => null, 'max_strike' => null];
 
         return [
             'chain' => [],
@@ -466,9 +508,9 @@ final class CalculatorChainReadService
         return [
             'strike' => $strike,
             'type' => $type,
-            'bid' => $this->nullableFloat($row['bid'] ?? null),
-            'ask' => $this->nullableFloat($row['ask'] ?? null),
-            'mid' => $this->nullableFloat($row['mid'] ?? null),
+            'bid' => CalculatorOptionPrice::firstPositive($row['bid'] ?? null),
+            'ask' => CalculatorOptionPrice::firstPositive($row['ask'] ?? null),
+            'mid' => CalculatorOptionPrice::firstPositive($row['mid'] ?? null),
             'expiry' => $expiration,
             'label' => CarbonImmutable::parse($expiration)->format('m-d'),
             'ticker' => $ticker,
@@ -483,10 +525,21 @@ final class CalculatorChainReadService
     /** @param Collection<int, array<string, mixed>> $rows */
     private function stats(Collection $rows): array
     {
+        $min = $max = null;
+        $priced = 0;
+        foreach ($rows as $row) {
+            $min = $min === null ? $row['strike'] : min($min, $row['strike']);
+            $max = $max === null ? $row['strike'] : max($max, $row['strike']);
+            if ($row['mid'] !== null || $row['bid'] !== null || $row['ask'] !== null) {
+                $priced++;
+            }
+        }
+
         return [
             'row_count' => $rows->count(),
-            'min_strike' => $rows->isEmpty() ? null : (float) $rows->min('strike'),
-            'max_strike' => $rows->isEmpty() ? null : (float) $rows->max('strike'),
+            'priced_count' => $priced,
+            'min_strike' => $min,
+            'max_strike' => $max,
         ];
     }
 
@@ -503,6 +556,7 @@ final class CalculatorChainReadService
         return [
             'expirations_count' => null,
             'row_count' => $stats['row_count'],
+            'priced_count' => $stats['priced_count'],
             'min_strike' => $min,
             'max_strike' => $max,
             'spot_price' => $spot,

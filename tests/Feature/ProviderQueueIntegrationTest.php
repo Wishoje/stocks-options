@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\MySqlTestCase;
 
 class ProviderQueueIntegrationTest extends MySqlTestCase
@@ -99,6 +100,209 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         }
         Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 2);
         $this->assertDatabaseCount('work_runs', 2);
+    }
+
+    public static function calculatorClocks(): array
+    {
+        return [
+            'winter' => ['2026-12-23', 10],
+            'summer, configured window' => ['2026-07-15', 7],
+        ];
+    }
+
+    #[DataProvider('calculatorClocks')]
+    public function test_durable_scheduler_compares_utc_heads_at_the_exact_cutoff(string $day, int $minutes): void
+    {
+        $at = CarbonImmutable::parse("$day 16:45:00", 'UTC');
+        $this->travelTo($at);
+        config([
+            'calculator.scheduler.fresh_minutes' => $minutes,
+            'product_universe.enabled' => true,
+            'product_universe.symbols' => ['ADBE', 'EDGE', 'FRESH'],
+        ]);
+        $cutoff = $at->subMinutes($minutes);
+        $this->publishCatalog('ADBE', $at->setTime(14, 39, 40), '2027-01-22');
+        $this->publishCatalog('EDGE', $cutoff, '2027-01-22');
+        $this->publishCatalog('FRESH', $cutoff->addSecond(), '2027-01-22');
+
+        $scheduler = app(CalculatorPrimeScheduler::class);
+        $this->assertSame('market_closed', $scheduler->dispatchDue($at->setTime(13, 25))['status']);
+        DB::enableQueryLog();
+        $this->assertSame(['ADBE', 'EDGE'], $scheduler->dispatchDue()['dispatched']);
+        $this->assertSame(['ADBE', 'EDGE'], $scheduler->dispatchDue($at->setTimezone('America/Chicago'))['coalesced']);
+        $this->assertStringNotContainsString('calculator_expiry_publication_rows', implode(' ', array_column(DB::getQueryLog(), 'query')));
+        DB::disableQueryLog();
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 2);
+        Http::assertNothingSent();
+    }
+
+    #[DataProvider('calculatorClocks')]
+    public function test_execution_compares_both_utc_heads_with_injected_market_time(string $day, int $minutes): void
+    {
+        $at = CarbonImmutable::parse("$day 16:45:00", 'UTC')->setTimezone('America/New_York');
+        config(['calculator.scheduler.fresh_minutes' => $minutes]);
+        $this->publishCatalog('ADBE', $at->subMinutes($minutes), '2027-01-22');
+        $freshness = app(CalculatorExecutionFreshness::class);
+        foreach ([null, '2027-01-22'] as $expiry) {
+            $this->assertTrue($freshness->isFresh('ADBE', $expiry, $at->subSecond()));
+            $this->assertFalse($freshness->isFresh('ADBE', $expiry, $at));
+            $this->assertFalse($freshness->isFresh('ADBE', $expiry, $at->addSecond()));
+        }
+    }
+
+    public function test_durable_mixed_catalog_completes_and_is_not_eligible_again_on_the_next_tick(): void
+    {
+        $now = CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC');
+        $this->travelTo($now);
+        config([
+            'product_universe.enabled' => true, 'product_universe.symbols' => ['ADBE'],
+            'services.massive.key' => 'fake', 'services.massive.base' => 'https://massive.test',
+        ]);
+        $this->publishCatalog('ADBE', $now->subHour(), '2027-01-22');
+        $repository = app(CalculatorPublicationRepository::class);
+        $head = $repository->expiryHead('ADBE', '2027-01-22');
+        Http::fake([
+            '*/v3/snapshot?*' => Http::response(['results' => []]),
+            '*/v3/snapshot/options/ADBE*' => Http::response(['results' => [
+                ['details' => ['expiration_date' => '2027-01-22', 'contract_type' => 'call', 'strike_price' => 205]],
+                ['details' => ['expiration_date' => '2027-01-29', 'contract_type' => 'call', 'strike_price' => 205],
+                    'day' => ['close' => 1.5], 'updated' => '2026-12-23T16:30:00Z'],
+            ]]),
+        ]);
+        $scheduler = app(CalculatorPrimeScheduler::class);
+        $this->assertSame(['ADBE'], $scheduler->dispatchDue()['dispatched']);
+        $job = Bus::dispatched(FetchCalculatorChainJob::class)->sole();
+        $job->handle();
+        $this->assertSame('completed', WorkRun::findOrFail($job->workRunId)->status);
+        $this->assertSame($head, $repository->expiryHead('ADBE', '2027-01-22'));
+        $this->assertSame(2, $repository->authoritativeCatalog('ADBE')['completed_count']);
+        $this->travel(5)->minutes();
+        $this->assertSame(0, $scheduler->dispatchDue()['eligible_count']);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 1);
+        Http::assertSentCount(2);
+    }
+
+    public function test_scheduled_recovery_from_a_zero_head_respects_cooldown_and_delayed_source_order(): void
+    {
+        $this->withoutMiddleware();
+        $now = CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC');
+        $this->travelTo($now);
+        config([
+            'product_universe.enabled' => true, 'product_universe.symbols' => ['ADBE'],
+            'services.massive.key' => 'fake', 'services.massive.base' => 'https://massive.test',
+        ]);
+        $expiry = '2027-01-22';
+        $this->publishCatalog('ADBE', $now->setTime(14, 39, 40), $expiry);
+        $repository = app(CalculatorPublicationRepository::class);
+        $zeroHead = $repository->expiryHead('ADBE', $expiry);
+        DB::table('calculator_expiry_publication_rows')->where('publication_id', $zeroHead['current_publication_id'])
+            ->update(['mid' => 0, 'bid' => 0, 'ask' => 0]);
+        $contract = [
+            'details' => ['expiration_date' => $expiry, 'contract_type' => 'call', 'strike_price' => 205],
+            'implied_volatility' => 0.28,
+        ];
+        $priced = fn (string $source, float $mid) => $contract + ['updated' => $source, 'last_quote' => ['midpoint' => $mid]];
+        Http::fake([
+            '*/v3/snapshot?*' => Http::response(['results' => []]),
+            '*/v3/snapshot/options/ADBE*' => Http::sequence()
+                ->push(['results' => [$contract]])
+                ->push(['results' => [$priced('2026-12-23T14:37:00Z', 2.25)]])
+                ->push(['results' => [$contract]])
+                ->push(['results' => [$priced('2026-12-23T16:50:00Z', 3.25)]])
+                ->push(['results' => [$priced('2026-12-23T16:49:59Z', 9.99)]]),
+        ]);
+        $scheduler = app(CalculatorPrimeScheduler::class);
+        $tick = function () use ($scheduler): WorkRun {
+            $this->assertSame(['ADBE'], $scheduler->dispatchDue()['dispatched']);
+            $job = Bus::dispatched(FetchCalculatorChainJob::class)->last();
+            $job->handle();
+
+            return WorkRun::findOrFail($job->workRunId);
+        };
+        // An old non-null source time on a zero observation is not a price.
+        $this->assertSame('completed', $tick()->status);
+        $this->assertNotSame($zeroHead, $repository->expiryHead('ADBE', $expiry));
+        $this->travel(5)->minutes();
+        $this->assertSame(0, $scheduler->dispatchDue()['eligible_count']);
+        $this->getJson('/api/option-chain?symbol=ADBE&expiry='.$expiry)->assertOk()
+            ->assertJsonPath('health.option_price_status', 'unavailable')->assertJsonPath('source_asof', null)
+            ->assertJsonPath('health.price_refresh_due', false);
+        $this->postJson('/api/prime-calculator', ['symbol' => 'ADBE'])->assertOk()->assertJsonPath('coalesced', true);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 1);
+        $this->travel(5)->minutes();
+        $this->assertSame('completed', $tick()->status);
+        $first = $repository->expiryHead('ADBE', $expiry);
+        $this->assertSame(2.25, (float) $repository->publishedExpiry('ADBE', $expiry)['rows'][0]['mid']);
+        foreach ([$first, $repository->catalogHead('ADBE')] as $head) {
+            $this->assertSame('2026-12-23 14:37:00', substr($head['max_source_asof'], 0, 19));
+        }
+        $this->travel(10)->minutes();
+        $this->assertSame('failed', $tick()->status);
+        $this->assertSame($first, $repository->expiryHead('ADBE', $expiry));
+        $this->assertSame(['ADBE'], $scheduler->dispatchDue()['coalesced']);
+        $this->travel(5)->minutes();
+        $this->assertSame('completed', $tick()->status);
+        $this->assertSame(3.25, (float) $repository->publishedExpiry('ADBE', $expiry)['rows'][0]['mid']);
+        $head = $repository->expiryHead('ADBE', $expiry);
+        $catalog = $repository->catalogHead('ADBE');
+        $this->travel(10)->minutes();
+        $tick();
+        $this->assertSame('superseded', $repository->latestRunForSymbol('ADBE')['run']['status']);
+        $this->assertSame($head, $repository->expiryHead('ADBE', $expiry));
+        $this->assertSame($catalog, $repository->catalogHead('ADBE'));
+        $this->assertDatabaseCount('option_snapshots', 2);
+        Http::assertSentCount(10);
+    }
+
+    public function test_selected_expiry_recovers_by_ordinary_post_and_keeps_its_prices_through_a_failed_retry(): void
+    {
+        $this->withoutMiddleware();
+        $this->travelTo(CarbonImmutable::parse('2026-12-23 16:45:00', 'UTC'));
+        config(['services.massive.key' => 'fake', 'services.massive.base' => 'https://massive.test']);
+        $params = ['symbol' => 'ADBE', 'expiry' => '2027-01-22'];
+        $url = '/api/option-chain?'.http_build_query($params);
+        $empty = [
+            'details' => ['expiration_date' => $params['expiry'], 'contract_type' => 'call', 'strike_price' => 205],
+            'implied_volatility' => 0.28,
+        ];
+        Http::fake([
+            '*/v3/snapshot?*' => Http::response(['results' => []]),
+            '*/v3/snapshot/options/ADBE*' => Http::sequence()
+                ->push(['results' => [$empty]])
+                ->push(['results' => [$empty]])
+                ->push(['results' => [$empty + ['updated' => '2026-12-23T16:43:00Z', 'day' => ['close' => 2.25]]]])
+                ->push(['results' => [$empty]]),
+        ]);
+        $refresh = function () use ($params): void {
+            $this->postJson('/api/prime-calculator', $params)->assertAccepted();
+            Bus::dispatched(FetchCalculatorChainJob::class)->last()->handle();
+        };
+        foreach ([1, 2] as $attempt) {
+            $refresh();
+            $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'unavailable')
+                ->assertJsonPath('run_state', 'complete')->assertJsonPath('failure_reason', null)
+                ->assertJsonPath('publication.retained', false)
+                ->assertJsonPath('health.price_refresh_due', false)->assertJsonPath('chain.0.mid', null);
+            $this->travel(9)->minutes();
+            $this->getJson($url)->assertJsonPath('health.price_refresh_due', false);
+            $this->postJson('/api/prime-calculator', $params)->assertOk()->assertJsonPath('coalesced', true);
+            Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, $attempt);
+            $this->travel(1)->minute();
+            $this->getJson($url)->assertJsonPath('health.price_refresh_due', true);
+        }
+        $refresh();
+        $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'available')
+            ->assertJsonPath('source_asof', '2026-12-23T16:43:00+00:00')
+            ->assertJsonPath('health.price_refresh_due', false)->assertJsonPath('chain.0.mid', 2.25);
+        $this->travel(10)->minutes();
+        $refresh();
+        $this->getJson($url)->assertOk()->assertJsonPath('health.option_price_status', 'stale')
+            ->assertJsonPath('run.failure_code', 'option_prices_unavailable')->assertJsonPath('chain.0.mid', 2.25);
+        $this->postJson('/api/prime-calculator', $params)->assertOk()->assertJsonPath('coalesced', true);
+        $this->assertDatabaseCount('calculator_catalog_heads', 0);
+        $this->assertDatabaseCount('option_snapshots', 0);
+        Bus::assertDispatchedTimes(FetchCalculatorChainJob::class, 4);
+        Http::assertSentCount(8);
     }
 
     public function test_execution_reuses_fresh_complete_catalog_without_provider_or_new_publication(): void
@@ -256,13 +460,13 @@ class ProviderQueueIntegrationTest extends MySqlTestCase
         $this->app->instance(ScheduledFillBackpressure::class, $mock);
     }
 
-    private function publishCatalog(string $symbol, CarbonImmutable $at): void
+    private function publishCatalog(string $symbol, CarbonImmutable $at, string $expiry = '2026-09-18'): void
     {
         $repository = app(CalculatorPublicationRepository::class);
         $run = $repository->startCatalogRun($symbol, ownerKey: 'fixture:'.$symbol, at: $at);
-        $repository->freezeCatalog($run['id'], ['2026-09-18'], 'massive-contracts', $at, true, '2026-12-18', at: $at);
-        $repository->stageAndPublishExpiry($run['id'], '2026-09-18', 'massive-snapshot', $at, $at, [[
-            'ticker' => 'O:SPY260918C00600000', 'type' => 'call', 'strike' => 600,
+        $repository->freezeCatalog($run['id'], [$expiry], 'massive-contracts', $at, true, $expiry, at: $at);
+        $repository->stageAndPublishExpiry($run['id'], $expiry, 'massive-snapshot', $at, $at, [[
+            'type' => 'call', 'strike' => 600,
             'bid' => 1.0, 'ask' => 1.2, 'mid' => 1.1, 'implied_volatility' => 0.2,
         ]], $at);
         $this->assertTrue($repository->completeCatalog($run['id'], $at)['advanced']);

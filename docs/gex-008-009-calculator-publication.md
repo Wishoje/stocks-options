@@ -18,16 +18,28 @@ An expected expiration failure terminalizes the candidate manifest as failed whi
 
 A selected-expiration refresh can advance only that expiration's pointer. It cannot make the symbol catalog complete.
 
+An expiration with contracts but no positive bid, ask or premium still establishes membership. In a mixed catalog the run stores its own immutable observation, with a null price time in the manifest. If the expiration already has prices, its pointer and high-water marks stay unchanged. The menu advances and the read API labels the retained prices stale with their original timestamp. Neither pruning path needs a reference from the new manifest to an older run.
+
+When a symbol has no usable prices, successive complete catalogs can add or remove dates. Contracts remain selectable for manual entry. The API reports unavailable prices with a null price time. Receipt time controls refresh reuse. Before accepting an entirely unpriced replacement, the writer checks prices on dates still selectable at completion in New York. This includes selected updates, priced predecessors and legacy rows. An outage that would hide prices fails and uses the existing cooldown.
+
+A proposed menu can use a price from a concurrent update or an earlier publication that beat a delayed quote for the same expiration. The winning price keeps its timestamp. The rejected quote supplies no published price and cannot relax the catalog's source-time check. An entirely unpriced batch cannot qualify through an older price alone.
+
+A delayed price can predate a zero-only observation. Only a higher generation can correct that observation clock. If both pointers are unpriced, the writer checks retained prices for the same symbol and expiration, including prices published before another expiration failed or while a catalog was partial. Catalog checks use only the symbol's completed catalogs. Rollback preserves the high-water marks.
+
+The manifest records a price time only when a priced observation advances the expiration pointer. The immutable candidate keeps its own timestamp for replay. Older catalog manifests sometimes recorded a price time for a rejected candidate. Once both pointers have moved on, the writer conservatively protects a positive price if the retained records cannot establish that it lost the race. A superseded selected run is known to have lost its only race. After pruning removes the rows, a receipt time alone cannot establish a past price.
+
 Scheduled full-catalog refreshes still use the GEX-007 scheduler claim, while API refreshes use a durable GEX-011 WorkRun. Both write through the same generation and source-time publication fences, so an older result cannot replace a newer one. Coalescing one provider request across those two producer types remains GEX-016 scope.
 
 The read API serves the current complete catalog. If a newer run is preparing, partial, failed, or capped, the response keeps the last complete catalog and usable rows, reports the candidate state separately, and returns an overall partial state. Every expiration includes its own readiness and publication metadata. The server also returns the resolved expiration when a requested expiration is unavailable.
 
 The API retains the legacy response fields for compatibility and adds catalog, run, publication, quote, and DTE metadata. Calculator rows include a stable contract identity, ticker, expiration date, integer DTE, and implied volatility.
 
+Price freshness follows the latest compatible run for the resolved expiration. Active work and run metadata follow the original request. The browser compares price timestamps within each source because legacy snapshots record receipt time and canonical publications can carry delayed market time. When the browser retains cached prices, it keeps their timestamp alongside the current response's expiration menu and run metadata.
+
 ## Correctness changes
 
 - The underlying price comes only from a timestamped `underlying_quotes` record that passes the configured session freshness policy. Missing or untrusted data returns `price=null`, `status=unavailable`, and disables calculations. A real price of exactly 100 remains valid.
-- The API calculates DTE from the `America/New_York` calendar date and returns an integer. The browser does not parse a date-only expiration or recalculate DTE.
+- The API calculates DTE from the `America/New_York` calendar date and returns an integer. The browser does not parse a date-only expiration or recalculate DTE. When retaining prices, it uses the current response's DTE for the matching expiration. A missing DTE leaves the day count unavailable and pauses time decay. Expiration day shows zero.
 - Call and put selection is atomic. Contract identity, type, strike, expiration, premium, IV, breakeven, payoff, and labels come from one row. A type switch selects the same-strike contract from the same provider contract family or clears the selection. Adjusted contracts are not paired across different deliverables.
 - Distinct standard and adjusted contracts remain separate even when they share type, strike, and expiration. Exact duplicate provider rows collapse deterministically; conflicting rows for one contract identity fail closed.
 - A manual entry price remains manual and is labeled as such. Automatic entry follows the selected contract's current premium.
@@ -51,7 +63,9 @@ It also makes `option_snapshots.underlying_price` nullable and adds `option_snap
 
 Canonical publication rows use a non-null stable contract key derived from the normalized provider ticker, with a deterministic type-and-strike fallback when no ticker exists. Adjusted contracts with the same expiration, type, and strike remain distinct when their provider tickers differ.
 
-`option_snapshots` remains a compatibility store while older non-calculator consumers are migrated. A successful fresh catalog performs the compatibility upsert only after canonical publication, in one transaction, when the legacy key can represent the full cohort. If adjusted contracts collide under the legacy type/strike/expiration key, the projection keeps the prior legacy cohort instead of collapsing contracts. Failed, capped, partial, superseded, selected-expiration, resumed, and stale-pointer candidates do not write a new legacy cohort. This full-chain transaction can briefly delay a concurrent selected-expiration publication for a very large symbol. It is a temporary bridge; later work should move remaining readers to immutable heads and remove the dual-write.
+`option_snapshots` remains a compatibility store while older non-calculator consumers are migrated. A successful fresh catalog performs the compatibility upsert only after canonical publication, in one transaction, when the legacy key can represent the full cohort. If adjusted contracts collide under the legacy type/strike/expiration key, the projection keeps the prior legacy cohort instead of collapsing contracts. Failed, capped, partial, superseded, selected-expiration, resumed, and stale-pointer candidates do not write a new legacy cohort. This full-chain transaction can briefly delay a concurrent selected-expiration publication for a very large symbol.
+
+The legacy projection also waits for a full refresh in which each expiration has a price representable at two decimals and every pointer belongs to that run. This avoids mixing old and new rows under a single fetch time or publishing zeros over valid prices. Legacy readers can lag or lose their fallback at the normal retention cutoff while an expiration remains unpriced. Canonical readers can still use the latest menu and each expiration's independently retained prices. The dual write can be removed once the remaining readers move to immutable heads.
 
 The prune command keeps current and previous catalog and expiration pointers. It locks and revalidates the retention cutoff and protected heads before deleting an old unreferenced run. Generation high-water rows are retained.
 

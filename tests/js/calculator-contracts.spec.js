@@ -61,6 +61,8 @@ describe('calculator contract state', () => {
     })
 
     it('identifies the exact pricing field used instead of calling every fallback a mid', () => {
+        expect(contractPremiumQuote({ mid: 0, bid: 2, ask: 2.4, last: 9 })).toEqual({ value: 2.2, source: 'bid_ask_midpoint' })
+        expect(contractPremiumQuote({ mid: '2oops', bid: true, ask: Infinity, iv: 0.5 })).toBeNull()
         expect(contractPremiumQuote({ mark: 4.25, bid: 4, ask: 5 })).toEqual({ value: 4.25, source: 'mark' })
         expect(contractPremiumQuote({ bid: 4, ask: 5 })).toEqual({ value: 4.5, source: 'bid_ask_midpoint' })
         expect(contractPremiumQuote({ bid: 4 })).toEqual({ value: 4, source: 'bid' })
